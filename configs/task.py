@@ -1,0 +1,62 @@
+import os
+
+
+class ConfigTask:
+    def __init__(self, base) -> None:
+        # Task and dataset selection
+        self.task = ['CUHK-SYSU', 'PRW', 'MVN'][1]
+
+        # Dataset-specific settings
+        self.dataset_settings = {
+            'CUHK-SYSU': {
+                'data_dir': 'cuhk_sysu',
+                'lut_size': 5532,
+                'cq_size': 5000,
+                'max_epochs': 15,
+                'multistep_milestones': [8],
+            },
+            'PRW': {
+                'data_dir': 'prw',
+                # 483 = the actual number of distinct labeled train identities (raw ids
+                # 1..478, 480..483, 932), densely remapped to 1..483 in datasets/prw.py.
+                'lut_size': 483,
+                'cq_size': 500,
+                'max_epochs': 12,
+                'multistep_milestones': [6],
+            },
+            'MVN': {
+                'data_dir': 'MovieNet-PS',
+                'lut_size': 3087,
+                'cq_size': 3000,
+                'max_epochs': 30,
+                'multistep_milestones': [20],
+                'min_size': 900,
+                'max_size': 1500,
+            },
+        }
+
+        # MovieNet-PS specific settings
+        self.mvn_train_appN = [10, 30, 50, 70, 100][0]
+        self.mvn_gallery_size = [2000, 4000, 10000][0]
+
+        # Get current task settings
+        task_cfg = self.dataset_settings[self.task]
+        self.lut_size = task_cfg['lut_size']
+        self.cq_size = task_cfg['cq_size']
+        self.max_epochs = task_cfg['max_epochs']
+        self.multistep_milestones = task_cfg['multistep_milestones']
+        self.input_min_size = task_cfg.get('min_size', 900)
+        self.input_max_size = task_cfg.get('max_size', 1500)
+        self.output_dir = 'ckpts/tmp'  # Default, overridden by --ckpt_dir
+
+        # Tag identifying the evaluation protocol variant, used in result filenames so two
+        # evaluations of the same checkpoint under different protocols cannot overwrite
+        # each other. MVN sweeps appearance-N and gallery size, so both belong in the tag.
+        self.eval_tag = {
+            'CUHK-SYSU': 'cuhk',
+            'PRW': 'prw',
+            'MVN': 'mvn-appN_{}-GS_{}'.format(self.mvn_train_appN, self.mvn_gallery_size),
+        }[self.task]
+
+        # Data paths
+        self.data_root = os.path.join(base.data_root_dir, task_cfg['data_dir'])

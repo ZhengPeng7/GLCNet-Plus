@@ -1,0 +1,241 @@
+import datetime
+import errno
+import json
+import os
+import os.path as osp
+import random
+import subprocess
+import time
+from collections import defaultdict, deque
+
+import numpy as np
+import torch
+from tabulate import tabulate
+
+
+# -------------------------------------------------------- #
+#                          Logger                          #
+# -------------------------------------------------------- #
+class SmoothedValue(object):
+    """
+    Track a series of values and provide access to smoothed values over a
+    window or the global series average.
+    """
+
+    def __init__(self, window_size=20, fmt=None):
+        if fmt is None:
+            fmt = "{median:.2f}"
+        self.deque = deque(maxlen=window_size)
+        self.total = 0.0
+        self.count = 0
+        self.fmt = fmt
+
+    def update(self, value, n=1):
+        self.deque.append(value)
+        self.count += n
+        self.total += value * n
+
+    @property
+    def median(self):
+        d = torch.tensor(list(self.deque), dtype=torch.float32)
+        return d.median().item()
+
+    @property
+    def avg(self):
+        d = torch.tensor(list(self.deque), dtype=torch.float32)
+        return d.mean().item()
+
+    @property
+    def global_avg(self):
+        return self.total / self.count
+
+    @property
+    def max(self):
+        return max(self.deque)
+
+    @property
+    def value(self):
+        return self.deque[-1]
+
+    def __str__(self):
+        return self.fmt.format(
+            median=self.median,
+            avg=self.avg,
+            global_avg=self.global_avg,
+            max=self.max,
+            value=self.value,
+        )
+
+
+class MetricLogger(object):
+    def __init__(self, delimiter="\t", log_file="training.log", append=False, main_process=True):
+        self.meters = defaultdict(SmoothedValue)
+        self.delimiter = delimiter
+        self.log_file = log_file
+        # In multi-GPU runs only the main process prints/writes the log to avoid N-fold duplication.
+        self.main_process = main_process
+        if self.main_process and self.log_file is not None and not append:
+            with open(self.log_file, "w") as f:
+                f.write("")
+
+    def update(self, **kwargs):
+        for k, v in kwargs.items():
+            if isinstance(v, torch.Tensor):
+                v = v.item()
+            assert isinstance(v, (float, int))
+            self.meters[k].update(v)
+
+    def __getattr__(self, attr):
+        if attr in self.meters:
+            return self.meters[attr]
+        raise AttributeError("'{}' object has no attribute '{}'".format(type(self).__name__, attr))
+
+    def __str__(self):
+        loss_str = []
+        for name, meter in self.meters.items():
+            loss_str.append("{}: {}".format(name, str(meter)))
+        return self.delimiter.join(loss_str)
+
+    def add_meter(self, name, meter):
+        self.meters[name] = meter
+
+    def _log_to_console_and_file(self, message):
+        if not self.main_process:
+            return
+        print(message)
+        if self.log_file is not None:
+            with open(self.log_file, "a") as f:
+                f.write(message + "\n")
+
+    def log(self, message):
+        self._log_to_console_and_file(message)
+
+    def log_every(self, iterable, print_freq, header=None):
+        i = 0
+        if not header:
+            header = ""
+        start_time = time.time()
+        space_fmt = ":" + str(len(str(len(iterable)))) + "d"
+        log_msg = self.delimiter.join([header, "[{0" + space_fmt + "}/{1}]", "time: {time_now}", "{meters}"])
+        for obj in iterable:
+            yield obj
+            # Gate on main_process here as well: non-main ranks never update the meters
+            # (train.py logs on the main process only), so formatting str(self) there would
+            # touch empty meters and crash.
+            if self.main_process and (i % print_freq == 0 or i == len(iterable) - 1):
+                time_now = time.asctime(time.gmtime())
+                message_to_log = log_msg.format(i, len(iterable), time_now=time_now, meters=str(self))
+                self._log_to_console_and_file(message_to_log)
+            i += 1
+        total_time = time.time() - start_time
+        total_time_str = str(datetime.timedelta(seconds=int(total_time)))
+        final_msg = "{} Total time: {} ({:.4f} s / it)".format(header, total_time_str, total_time / len(iterable))
+        self._log_to_console_and_file(final_msg)
+
+
+# -------------------------------------------------------- #
+#                      File operation                      #
+# -------------------------------------------------------- #
+def mkdir(path):
+    try:
+        os.makedirs(path)
+    except OSError as e:
+        if e.errno != errno.EEXIST:
+            raise
+
+
+def write_json(obj, fpath):
+    mkdir(osp.dirname(fpath))
+    _obj = {k: v for k, v in obj.items() if not isinstance(v, np.ndarray)}
+    with open(fpath, "w") as f:
+        json.dump(_obj, f, indent=4, separators=(",", ": "))
+
+
+def _json_default(obj):
+    # numpy scalars carry .item(); anything else is stringified rather than losing the row.
+    return obj.item() if hasattr(obj, "item") else str(obj)
+
+
+def append_jsonl(record, fpath):
+    """Append one JSON object as one line.
+
+    Always write to a PER-RUN file (under a checkpoint dir), never to a file shared by
+    concurrently running evaluations -- aggregation is a separate read-only step
+    (tools/collect_results.py).
+    """
+    mkdir(osp.dirname(fpath))
+    with open(fpath, "a") as f:
+        f.write(json.dumps(record, sort_keys=True, default=_json_default) + "\n")
+
+
+def git_short_sha(path=None):
+    """Short HEAD sha of the repo containing `path`, plus `-dirty` if tracked files differ, or None.
+
+    Best-effort provenance only: a missing git, a detached worktree or a non-repo copy must
+    never break an evaluation, so failures degrade to None instead of raising.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "describe", "--always", "--dirty", "--abbrev=7"],
+            cwd=path or osp.dirname(osp.dirname(osp.abspath(__file__))),
+            capture_output=True, text=True, timeout=10,
+        )
+        return out.stdout.strip() or None
+    except Exception:
+        return None
+
+
+# -------------------------------------------------------- #
+#                           Misc                           #
+# -------------------------------------------------------- #
+def create_small_table(small_dict):
+    """
+    Create a small table using the keys of small_dict as headers. This is only
+    suitable for small dictionaries.
+
+    Args:
+        small_dict (dict): a result dictionary of only a few items.
+
+    Returns:
+        str: the table as a string.
+    """
+    keys, values = tuple(zip(*small_dict.items()))
+    table = tabulate(
+        [values],
+        headers=keys,
+        tablefmt="pipe",
+        floatfmt=".3f",
+        stralign="center",
+        numalign="center",
+    )
+    return table
+
+
+def load_weights(ckpt_path, model):
+    state_dict = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+    state_dict = check_state_dict(state_dict)
+    # Strict load: an eval/demo checkpoint must match the model exactly; fail loudly on any
+    # missing/unexpected/shape-mismatched key rather than evaluating a partially-loaded model.
+    model.load_state_dict(state_dict)
+    return None
+
+
+def set_random_seed(seed):
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    random.seed(seed)
+    np.random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+
+
+def check_state_dict(state_dict, unwanted_prefixes=['module.', '_orig_mod.']):
+    for k, v in list(state_dict.items()):
+        prefix_length = 0
+        for unwanted_prefix in unwanted_prefixes:
+            if k[prefix_length:].startswith(unwanted_prefix):
+                prefix_length += len(unwanted_prefix)
+        state_dict[k[prefix_length:]] = state_dict.pop(k)
+    return state_dict
