@@ -20,7 +20,6 @@ This repo is the official implementation of "[**Global-Local Context Network for
 
 + Overall architecture of our GLCNet:
 
-![arch](README.assets/GLCNet_arch_v2.svg)
 
 ### Performance
 
@@ -38,11 +37,9 @@ This repo is the official implementation of "[**Global-Local Context Network for
 
 + Different gallery size on CUHK-SYSU:
 
-<img src="README.assets/one-two_step.png" />
 
 + Qualitative Results:
 
-    <img src="README.assets/qual_res_allInOne.svg" />
 
 ### Env
 
