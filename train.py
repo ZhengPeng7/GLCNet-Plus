@@ -200,8 +200,6 @@ def main(args):
                     torch.save(accelerator.unwrap_model(model).state_dict(), os.path.join(output_dir, "epoch_best.pth"))
                 else:
                     main_logger.log(f'Epoch {epoch}: mAP={mAP:.4f}, top-1={top1:.4f}, score={score:.4f} (best: Epoch {best_epoch}, score={best_score:.4f})')
-        if accelerator.is_main_process:
-            torch.save(accelerator.unwrap_model(model).state_dict(), os.path.join(output_dir, "epoch_last.pth"))
         accelerator.wait_for_everyone()
 
     if tb_writer:

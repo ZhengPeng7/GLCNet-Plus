@@ -19,7 +19,6 @@ ckpt_dir="ckpts/${method}_${task}"
 
 case "${which}" in
     best)   ckpt="${ckpt_dir}/epoch_best.pth" ;;
-    last)   ckpt="${ckpt_dir}/epoch_last.pth" ;;
     latest) ckpt=$(ls -t ${ckpt_dir}/epoch_*.pth 2>/dev/null | head -1) ;;   # epoch_* only: *.pth would match eval_cache.pth
     *)      ckpt="${which}" ;;
 esac

@@ -67,7 +67,7 @@ Task is read from `configs/task.py`; checkpoints go to `ckpts/METHOD_TASK/`. Exa
 
 ### Eval
 
-`bash ./scripts/eval.sh GPU_ID METHOD [best|last|latest|CKPT_PATH] [--cbgm] [--use_cache] [--save_cache]`
+`bash ./scripts/eval.sh GPU_ID METHOD [best|latest|CKPT_PATH] [--cbgm] [--use_cache] [--save_cache]`
 
 It runs as a single process on one GPU and evaluates `ckpts/METHOD_TASK/epoch_best.pth` by default, without CBGM (`--cbgm` turns it on). Flags are read from the 4th argument on, so name the checkpoint first, e.g. `bash ./scripts/eval.sh 0 exp1 best --cbgm`. The console log (`eval_best.log` for the defaults, `eval_best_cbgm.log` with `--cbgm`) and the JSONL result row (`eval_results.jsonl`) are written next to the evaluated checkpoint. To evaluate a checkpoint directly: `python eval.py --ckpt path/to/epoch_best.pth` (add `--cbgm` for the CBGM algorithm).
 
@@ -75,7 +75,7 @@ It runs as a single process on one GPU and evaluates `ckpts/METHOD_TASK/epoch_be
 
 `bash ./scripts/infer.sh GPU_ID METHOD|CKPT_PATH [QUERY_IMG] [QUERY_BOX] [GALLERY] [OUT_DIR]`
 
-It wraps `demo.py` and runs on one GPU. A checkpoint path is used as given; a METHOD resolves to `ckpts/METHOD_TASK/epoch_best.pth` (else `epoch_last.pth`, else the latest `epoch_*.pth`). QUERY_BOX is `x1,y1,x2,y2` and GALLERY a directory or glob pattern; by default it runs on the bundled `demo_imgs/` (`query.jpg` with box `0,0,466,943`, gallery `gallery-*.jpg`) and writes result images to `e_preds/`. Example: `bash ./scripts/infer.sh 0 exp1 my/q.jpg 10,20,120,400 my/gallery`. The paper's ResNet-50 model (`ICASSP-archive` branch) runs at **10.3 fps** on a single Tesla V100 GPU with batch_size 3; this is not the speed of the current DINOv3 default.
+It wraps `demo.py` and runs on one GPU. A checkpoint path is used as given; a METHOD resolves to `ckpts/METHOD_TASK/epoch_best.pth` (else the latest `epoch_*.pth`). QUERY_BOX is `x1,y1,x2,y2` and GALLERY a directory or glob pattern; by default it runs on the bundled `demo_imgs/` (`query.jpg` with box `0,0,466,943`, gallery `gallery-*.jpg`) and writes result images to `e_preds/`. Example: `bash ./scripts/infer.sh 0 exp1 my/q.jpg 10,20,120,400 my/gallery`. The paper's ResNet-50 model (`ICASSP-archive` branch) runs at **10.3 fps** on a single Tesla V100 GPU with batch_size 3; this is not the speed of the current DINOv3 default.
 
 ### Weights
 You can download our well-trained models -- cuhk_957.pth and prw_469.pth from [my google-drive folder for GLCNet](https://drive.google.com/drive/folders/1wbq5jptOGxXDE0ze1tAMdcvXEaE1Wybt).

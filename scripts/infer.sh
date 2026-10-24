@@ -1,7 +1,7 @@
 #!/bin/bash
 # Person-search inference / visualization on arbitrary images via demo.py (single-GPU).
 # Usage: ./scripts/infer.sh [gpu] [method|ckpt] [query] [query_box] [gallery] [out_dir]
-#   method|ckpt : an explicit .pth path, or a method name (resolves best/last/latest under ckpts/${method}_${task})
+#   method|ckpt : an explicit .pth path, or a method name (resolves best/latest under ckpts/${method}_${task})
 #   query_box  : 'x1,y1,x2,y2'    gallery : a directory or glob pattern
 #   out_dir    : where result images go; defaults to e_preds/ (never next to the source images)
 # Examples:
@@ -17,13 +17,12 @@ gallery=${5:-demo_imgs/gallery-*.jpg}
 out_dir=${6:-}
 task=$(python3 -m configs --print_task)
 
-# Resolve ckpt: explicit .pth path, else best -> last -> latest under ckpts/${method}_${task}.
+# Resolve ckpt: explicit .pth path, else best -> latest under ckpts/${method}_${task}.
 if [ -f "${method}" ]; then
     ckpt="${method}"
 else
     ckpt_dir="ckpts/${method}_${task}"
     ckpt="${ckpt_dir}/epoch_best.pth"
-    [ -f "${ckpt}" ] || ckpt="${ckpt_dir}/epoch_last.pth"
     [ -f "${ckpt}" ] || ckpt=$(ls -t ${ckpt_dir}/epoch_*.pth 2>/dev/null | head -1)
 fi
 [ -f "${ckpt}" ] || { echo "No checkpoint found ('${method}')"; exit 1; }
