@@ -34,10 +34,10 @@ class SwinRes4Head(nn.Module):
         out_channels = self.out_channels[1]
         self.res4_conv = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
-            build_norm_layer(out_channels, config.norm_res4, eps=1e-3),
+            build_norm_layer(out_channels, eps=1e-3),
             nn.ReLU(inplace=True),
             nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False),
-            build_norm_layer(out_channels, config.norm_res4, eps=1e-3),
+            build_norm_layer(out_channels, eps=1e-3),
             nn.ReLU(inplace=True),
         )
 
@@ -72,7 +72,7 @@ class DinoRes4Head(nn.Module):
         # Every DINOv3 entry has equal res3/res4 channels, so one conv suffices.
         self.res4_conv = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
-            build_norm_layer(out_channels, config.norm_res4, eps=1e-3),
+            build_norm_layer(out_channels, eps=1e-3),
             nn.ReLU(inplace=True),
         )
 
@@ -80,6 +80,28 @@ class DinoRes4Head(nn.Module):
         x_pooled = F.adaptive_max_pool2d(x, 1)
         feat_res4_pooled = F.adaptive_max_pool2d(self.res4_conv(x), 1)
         return OrderedDict([["feat_res3", x_pooled], ["feat_res4", feat_res4_pooled]])
+
+
+class DinoBlockRoIHead(nn.Module):
+    """RoI head continuing the frozen trunk with one pretrained, trainable DINOv3 block on the RoI tokens (DinoBlockHead,
+    'input' prefix): feat_res3 = max-pooled input, feat_res4 = max-pooled block output."""
+    def __init__(self):
+        super().__init__()
+        from models.modules.parts import DinoBlockHead  # parts imports models.backbones: circular at module level
+        self.block = DinoBlockHead(num_blocks=1)
+
+    def forward(self, x):
+        x_pooled = F.adaptive_max_pool2d(x, 1)
+        feat_res4_pooled = F.adaptive_max_pool2d(self.block(x), 1)
+        return OrderedDict([["feat_res3", x_pooled], ["feat_res4", feat_res4_pooled]])
+
+
+def build_roi_head(head_type, backbone):
+    """One stage's RoI head on the RoI-pooled feat_res3 of a DINOv3 backbone (stage 1: config.roi_head_stage1; stage 2: res4_conv)."""
+    if head_type == 'res4_conv':
+        return DinoRes4Head(backbone)
+    assert head_type == 'dino_block', f'unknown roi head {head_type}'
+    return DinoBlockRoIHead()
 
 
 _BB_LOAD_MIN_MATCH_FRAC = 0.5  # refuse to "load" a mostly-random backbone
@@ -144,7 +166,7 @@ def build_backbone(bb_name, pretrained=True):
     Returns:
         tuple: (backbone, box_head) where:
             - backbone: has out_channels (int), forward returns OrderedDict with feat_res3
-            - box_head: has out_channels ([int, int]), forward returns OrderedDict with feat_res3 and feat_res4
+            - box_head: the stage-1 RoI head, forward returns OrderedDict with the features in config.roi_head_feats[1]
     """
     backbone, box_head = _build_backbone_and_head(bb_name, pretrained)
     if config.freeze_bb:
@@ -199,7 +221,7 @@ def _build_backbone_and_head(bb_name, pretrained):
 
         out_channels = config.bb_out_channels_collection[bb_name]
         backbone = DinoBackbone(dino_model, out_channels)
-        box_head = DinoRes4Head(backbone)
+        box_head = build_roi_head(config.roi_head_stage1, backbone)
         return backbone, box_head
 
     else:

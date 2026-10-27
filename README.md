@@ -54,7 +54,7 @@ Find all relevant data on [my google-drive folder](https://drive.google.com/driv
 
 ### Config
 
-There is no YACS or yaml config. All settings live in plain-Python files under `configs/`: `task.py` (dataset selection, per-task LUT/CQ/epochs/input size), `model.py` (backbone, context, multi-part, NAE, RPN/ROI, backbone-weight paths), `train.py` (optimizer/LR/scheduler/precision), plus `loss.py`, `data.py`, `misc.py`. They are merged into one `config` object in `configs/config.py`. Switch dataset by editing `task` in `configs/task.py`.
+There is no YACS or yaml config. All settings live in plain-Python files under `configs/`: `task.py` (dataset selection, per-task LUT/CQ/epochs/input size), `model.py` (backbone, multi-part, NAE, RPN/ROI, backbone-weight paths), `train.py` (optimizer/LR/scheduler/precision), plus `loss.py`, `data.py`, `misc.py`. They are merged into one `config` object in `configs/config.py`. Switch dataset by editing `task` in `configs/task.py`.
 
 ### Train
 

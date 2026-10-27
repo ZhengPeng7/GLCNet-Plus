@@ -7,6 +7,7 @@ exp_*
 vis/
 e_preds/
 .eval_done*/
+preempted_attempt_*/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -16,17 +16,6 @@ class ConfigModel:
         # DINOv3 exposes a single feature stage: the block whose output is feat_res3 (stride 16).
         self.dino_v3_out_indices = {'dino_v3_b': (7,), 'dino_v3_l': (17,)}.get(self.bb)
 
-        # Normalization choice per module group (default 'BN' = baseline; 'none' = no norm).
-        # norm_context: 2D conv context heads (per-image, small batch) -> GN recommended (batch-independent, B=1-safe).
-        # norm_nae:     NAE projector (RoI batch) -> BN baseline; LN if experimenting (1D).
-        # norm_head:    BBoxRegressor (RoI batch) -> BN baseline; LN if experimenting (1D).
-        # norm_res4:    res4_conv head fabricating feat_res4 from RoI-pooled feat_res3 (2D conv) -> BN baseline.
-        # The NAE rescaler is hard-pinned to BN in code (size-1 dim makes LN/GN degenerate).
-        self.norm_context = ['BN', 'GN', 'none'][0]
-        self.norm_nae = ['BN', 'LN', 'none'][0]
-        self.norm_head = ['BN', 'LN', 'none'][0]
-        self.norm_res4 = ['BN', 'GN', 'none'][0]
-
         # Backbone output channels: [res3_channels, res4_channels]
         # For Swin: res3=stage2 (4*C), res4=stage3 (8*C) to match ResNet stride 16/32
         # For DINOv3: all stages have same channels (ViT architecture)
@@ -38,6 +27,19 @@ class ConfigModel:
             'dino_v3_b': [768, 768],
         }
         self.bb_out_channels = self.bb_out_channels_collection[self.bb]
+        # Stage-1 RoI head on the RoI-pooled feat_res3 (DINOv3 only): 'res4_conv' = DinoRes4Head; 'dino_block' = one pretrained,
+        # trainable DINOv3 block after dino_v3_out_indices ('input' prefix). The stage-2 RoI head is always res4_conv.
+        self.roi_head_stage1 = 'dino_block' if 'dino_v3' in self.bb else 'res4_conv'
+        assert self.roi_head_stage1 in ('res4_conv', 'dino_block'), f'unknown roi_head_stage1 {self.roi_head_stage1}'
+        assert 'dino_v3' in self.bb or self.roi_head_stage1 == 'res4_conv', 'roi_head_stage1 dino_block: DINOv3 only'
+        # Per stage: names / channels of the pooled features the head returns (both RoI heads return feat_res3 and feat_res4).
+        self.roi_head_feats = {stage: ['feat_res3', 'feat_res4'] for stage in (1, 2)}
+        self.roi_head_channels = {stage: self.bb_out_channels[:len(names)] for stage, names in self.roi_head_feats.items()}
+        # Per stage: the pooled feature the stage's box predictor reads (the head's last output) and its channels.
+        self.roi_head_box_feat = {stage: names[-1] for stage, names in self.roi_head_feats.items()}
+        self.roi_head_box_channels = {stage: channels[-1] for stage, channels in self.roi_head_channels.items()}
+        # SeqNet: stage 2 starts as a deepcopy of stage 1 when stage 1 is res4_conv too.
+        self.roi_head_stage2_copies_stage1 = self.roi_head_stage1 == 'res4_conv'
 
         # Backbone weights
         self.weights_root_dir = os.path.join(base.sys_home_dir, 'weights/cv')
@@ -58,33 +60,32 @@ class ConfigModel:
                 model_name_dir = ''
             self.weights[model_name] = os.path.join(self.weights_root_dir, model_name_dir, weights_file)
 
-        # Context extraction settings
-        self.cxt_scene_enabled = True
-        self.cxt_group_enabled = True
-        self.cxt = self.cxt_scene_enabled or self.cxt_group_enabled
-
-        # Group context extractor type: 0=AdaptiveMaxPool, 1=Attentioned(ContextExtractor1), 3=MultiScale(ContextExtractor3_group)
-        self.cxt_ext_group = [0, 1, 3][2]
-
-        # Context feature dimensions
-        self.cxt_scene_len = self.bb_out_channels[0] * int(self.cxt_scene_enabled)
-        self.cxt_group_len = self.bb_out_channels[1] * int(self.cxt_group_enabled)
-
         # Memory optimization settings
         # NOTE: checkpointed segments re-run their forward during backward, so BatchNorm running
         # stats are EMA-updated twice per step while this is ON (effective momentum ~2x).
         self.gradient_checkpointing = False  # Save ~30-40% memory, slightly slower
         self.SDPA_enabled = True  # Use PyTorch scaled dot product attention
 
-        # Multi-part matching settings
+        # Multi-part matching settings (MultiPartSpliter, models/modules/parts.py): a part head runs on the RoI
+        # feature map, then each granularity is max-pooled into horizontal stripes -> one embedding per stripe.
         self.multi_part_matching = True
-        # MultiPartSpliter splits RoI features into 1+2+3 horizontal stripes across 3 granularity
-        # blocks (scales [1, 2, 3] in models/modules/parts.py) -> 6 part embeddings.
-        self.mps_num_parts = 1 + 2 + 3
+        # One part head shared by all granularities: the pretrained, trainable DINOv3 block(s) right after dino_v3_out_indices
+        # (input-layer cls / register prefix) on a DINOv3 backbone, else one ImageNet ResNet-50 layer4 (MGN-style, 2048-d).
+        self.mps_head = 'dino_block' if 'dino_v3' in self.bb else 'resnet_layer4'
+        self.mps_dino_blocks = 1          # 'dino_block' only: how many consecutive trunk blocks the head continues
+        assert self.mps_dino_blocks >= 1, 'a dino_block MPM head needs at least one block'
+        self.mps_parts_per_granularity = [1, 2, 3]   # stripes per granularity on the one shared head; [1, 1, 1] = three global stripes, no split
+        self.mps_num_parts = sum(self.mps_parts_per_granularity)
         self.mps_norm_len = [384, 192, 96][1] // self.mps_num_parts
+        self.mps_channels = 2048 if self.mps_head == 'resnet_layer4' else self.bb_out_channels[0]
+        # Part feature names in embedding order; a granularity with a single stripe keeps the bare name.
+        self.mps_feat_names = [name for i, n in enumerate(self.mps_parts_per_granularity, 1) for name in
+                               ([f'feat_granularity_{i}'] if n == 1 else [f'feat_granularity_{i}_horizon_{j}' for j in range(1, n + 1)])]
 
-        # NAE dimensions (auto-configured)
-        self.nae_dims = self._get_nae_dims()
+        # SeqNet second stage (glcnet.py SeqRoIHeads): re-pool the RoI maps on the stage-1 refined boxes, run the stage-2
+        # RoI head (reid_head) and, with stage2_box_reg, regress the boxes again (BBoxRegressor). Test scores are stage-1.
+        self.stage2_box_reg = True     # BBoxRegressor + loss_box_reg; False keeps the stage-1 refined boxes
+        self.nae_dims = [256, 128]     # NAE widths of the stage-2 head's feat_res3 / feat_res4
 
         # RPN settings
         self.rpn_nms_thresh = 0.7
@@ -114,11 +115,3 @@ class ConfigModel:
         # RoI-align pooling geometry (consumed by box_roi_pool in glcnet.py).
         self.roi_pool_output_size = 14
         self.roi_pool_sampling_ratio = 2
-
-    def _get_nae_dims(self):
-        dims = [256, 128]
-        if self.cxt_scene_enabled:
-            dims.append(128)
-        if self.cxt_group_enabled:
-            dims.append(128)
-        return dims

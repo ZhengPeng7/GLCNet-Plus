@@ -9,6 +9,9 @@ task_name=${3:-$(basename "$(pwd)")}
 eval_devices=${4:-}
 EVAL_BLOCKING="${EVAL_BLOCKING:-0}"   # 1=sub/rjob-safe foreground wait; 0=local background wait.
 EVAL_WHICH="${EVAL_WHICH:-best}"
+# RJOB_RECREATED_ATTEMPT=1 (set by scripts/sub_inner.sh for a re-created idle cluster attempt, whose finished runs
+# scripts/sub_prepare_attempt.sh kept): their training and an already recorded evaluation are skipped below.
+recreated_task=""; [ "${RJOB_RECREATED_ATTEMPT:-0}" = 1 ] && recreated_task=$(python3 -m configs --print_task)
 
 if [ -n "${eval_devices}" ]; then
     eval_devices=${eval_devices%%,} && eval_devices=${eval_devices##,}
@@ -35,6 +38,11 @@ launch_eval() {
         if [ -n "${prev_method}" ]; then
             until [ -f "${eval_done_dir}/${prev_method}" ]; do sleep 5; done
         fi
+        if [ -n "${recreated_task}" ] && [ "${EVAL_WHICH}" = best ] && grep -qs '"cbgm": false.*"ckpt": "[^"]*/epoch_best.pth".*"error": null' "ckpts/${method}_${recreated_task}/eval_results.jsonl"; then
+            echo "[train_test] eval ${method} already recorded in ckpts/${method}_${recreated_task}/eval_results.jsonl, skipped"
+            echo 0 > "${eval_done_dir}/${method}"
+            exit 0
+        fi
         echo "[train_test] eval ${method} starting on GPU(s) ${eval_devices} at $(date)"
         bash scripts/eval.sh "${eval_devices}" "${method}" "${EVAL_WHICH}"
         st=$?
@@ -60,7 +68,12 @@ wait_evals_then_report() {
 echo "[train_test] train GPUs=${devices}; dedicated_eval GPUs=${eval_devices:-none}; EVAL_BLOCKING=${EVAL_BLOCKING}"
 for run_id in $(seq 0 $((N_RUNS - 1))); do
     method="${task_name}$( [ ${run_id} -gt 0 ] && echo "_${run_id}" )"
-    bash scripts/train.sh "${devices}" "${method}" || { st=$?; echo "[train_test] train ${method} failed (${st})." >&2; exit ${st}; }
+    # train.py writes "Total training time" only after its last epoch: a kept finished run is only evaluated.
+    if [ -n "${recreated_task}" ] && grep -qs '^Total training time' "ckpts/${method}_${recreated_task}/training.log"; then
+        echo "[train_test] train ${method}: training already finished in ckpts/${method}_${recreated_task}, skipped"
+    else
+        bash scripts/train.sh "${devices}" "${method}" || { st=$?; echo "[train_test] train ${method} failed (${st})." >&2; exit ${st}; }
+    fi
     methods+=("${method}")
     if [ -n "${eval_devices}" ]; then
         launch_eval "${method}" "${prev_eval_method}"

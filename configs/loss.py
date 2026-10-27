@@ -12,5 +12,4 @@ class ConfigLoss:
         self.lw_proposal_reg = 10
         self.lw_proposal_cls = 1
         self.lw_box_reg = 1
-        self.lw_box_cls = 1
         self.lw_box_reid = 1

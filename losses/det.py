@@ -7,7 +7,6 @@ def detection_losses(
     proposal_regs,
     proposal_labels,
     proposal_reg_targets,
-    box_cls_scores,
     box_regs,
     box_labels,
     box_reg_targets,
@@ -19,7 +18,6 @@ def detection_losses(
 
     # Cast to float32 for numerical stability with bf16/fp16
     loss_proposal_cls = F.cross_entropy(proposal_cls_scores.float(), proposal_labels)
-    loss_box_cls = F.binary_cross_entropy_with_logits(box_cls_scores.float(), box_labels.float())
 
     # get indices that correspond to the regression targets for the
     # corresponding ground truth labels, to be used with advanced indexing
@@ -36,22 +34,18 @@ def detection_losses(
     )
     loss_proposal_reg = loss_proposal_reg / proposal_labels.numel()
 
-    sampled_pos_inds_subset = torch.nonzero(box_labels > 0).squeeze(1)
-    labels_pos = box_labels[sampled_pos_inds_subset]
-    N = box_cls_scores.size(0)
-    box_regs = box_regs.reshape(N, -1, 4)
+    losses = dict(loss_proposal_cls=loss_proposal_cls, loss_proposal_reg=loss_proposal_reg)
+    if box_regs is not None:
+        sampled_pos_inds_subset = torch.nonzero(box_labels > 0).squeeze(1)
+        labels_pos = box_labels[sampled_pos_inds_subset]
+        N = box_regs.size(0)
+        box_regs = box_regs.reshape(N, -1, 4)
 
-    # Cast to float32 for numerical stability with bf16/fp16
-    loss_box_reg = F.smooth_l1_loss(
-        box_regs[sampled_pos_inds_subset, labels_pos].float(),
-        box_reg_targets[sampled_pos_inds_subset].float(),
-        reduction="sum",
-    )
-    loss_box_reg = loss_box_reg / box_labels.numel()
-
-    return dict(
-        loss_proposal_cls=loss_proposal_cls,
-        loss_proposal_reg=loss_proposal_reg,
-        loss_box_cls=loss_box_cls,
-        loss_box_reg=loss_box_reg,
-    )
+        # Cast to float32 for numerical stability with bf16/fp16
+        loss_box_reg = F.smooth_l1_loss(
+            box_regs[sampled_pos_inds_subset, labels_pos].float(),
+            box_reg_targets[sampled_pos_inds_subset].float(),
+            reduction="sum",
+        )
+        losses['loss_box_reg'] = loss_box_reg / box_labels.numel()
+    return losses
