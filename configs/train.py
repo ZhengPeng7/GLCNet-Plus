@@ -3,6 +3,7 @@ class ConfigTrain:
         # Faster-training settings
         self.precisionHigh = True
         self.mixed_precision = ['bf16', 'fp16', 'no'][0]
+        self.torch_compile = False  # torch.compile the training model; eval and saved weights use the eager module
 
         # Learning rate settings. lr scales with the PER-PROCESS batch only; multi-GPU keeps it
         # unchanged (SeqNet-lineage convention) — scale by world size manually if linear scaling

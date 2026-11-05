@@ -6,12 +6,12 @@
 #                                                       <cell>/preempted_attempt_<stamp>/; a run dir whose training.log
 #                                                       has no "Total training time" line (train.py writes it only after
 #                                                       the last epoch) is removed and trained again from scratch (never
-#                                                       resumed); a run dir with that line is kept and its eval logs are
-#                                                       copied into the archive (a recorded row keeps its log; a redone
-#                                                       evaluation overwrites it), train_test.sh then skips its training
-#                                                       and only evaluates it; exit 4 (re-created attempt);
+#                                                       resumed); a run dir with that line is kept (train.py writes the
+#                                                       run's result row before it): its eval logs (CBGM evals of
+#                                                       sub_inner.sh --cbgm) are copied into the archive and
+#                                                       train_test.sh skips the run; exit 4 (re-created attempt);
 #   - anything else (first attempt, another job's)   -> touch nothing, exit 0 (train.sh's run-dir guard decides).
-# Usage: KUBEBRAIN_RJOB_NAME=<job> bash scripts/sub_prepare_attempt.sh <task_name> <task> <current_console_log> <N_RUNS>
+# Usage: KUBEBRAIN_RJOB_NAME=<job> bash scripts/sub_idle_prepare_attempt.sh <task_name> <task> <current_console_log> <N_RUNS>
 task_name=${1:?task_name}
 task=${2:?task}
 current_console=${3:?current console log}
@@ -19,7 +19,7 @@ n_runs=${4:?N_RUNS}
 
 failed_markers=$(ls FAILED_console_rjob_"${task_name}"_*.txt 2>/dev/null)
 if [ -n "${failed_markers}" ]; then
-    echo "[sub_prepare_attempt] previous attempt failed on its own ($(echo "${failed_markers}" | tr '\n' ' ')): not retrying"
+    echo "[sub_idle_prepare_attempt] previous attempt failed on its own ($(echo "${failed_markers}" | tr '\n' ' ')): not retrying"
     exit 3
 fi
 # Run dirs this job's train_test.sh creates (same naming): ckpts/<task_name>_<task>, ckpts/<task_name>_<run_id>_<task>.
@@ -46,6 +46,5 @@ for d in ${run_dirs}; do
         removed="${removed} ${d}"
     fi
 done
-rm -rf .eval_done.*
-echo "[sub_prepare_attempt] previous attempt was killed: $(ls "${archive}" | wc -l) records archived to ${archive}/; trained runs kept:${kept:- none}; removed (trained again from scratch):${removed:- none}"
+echo "[sub_idle_prepare_attempt] previous attempt was killed: $(ls "${archive}" | wc -l) records archived to ${archive}/; trained runs kept:${kept:- none}; removed (trained again from scratch):${removed:- none}"
 exit 4

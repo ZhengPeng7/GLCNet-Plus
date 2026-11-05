@@ -4,7 +4,7 @@
 rm -rf __pycache__ */__pycache__ */*/__pycache__
 
 # Train / eval outputs
-rm -rf ckpts/ .eval_done.*/
+rm -rf ckpts/
 rm -rf vis/
 
 # Inference result images (demo.py / infer.sh)

@@ -62,7 +62,7 @@ class GLCNet(nn.Module):
         box_roi_pool = MultiScaleRoIAlign(
             featmap_names=["feat_res3"], output_size=config.roi_pool_output_size, sampling_ratio=config.roi_pool_sampling_ratio
         )
-        box_predictor = BBoxRegressor(config.roi_head_box_channels[2], num_classes=2, bn_neck=config.roi_head_bn_neck) if config.stage2_box_reg else None
+        box_predictor = BBoxRegressor(config.roi_head_box_channels[2], num_classes=2, bn_neck=config.roi_head_bn_neck)
 
         if config.multi_part_matching:
             self.mps = MultiPartSpliter()
@@ -171,8 +171,7 @@ class GLCNet(nn.Module):
         losses["loss_rpn_cls"] = losses["loss_rpn_cls"].float() * self.lw_rpn_cls
         losses["loss_proposal_reg"] = losses["loss_proposal_reg"].float() * self.lw_proposal_reg
         losses["loss_proposal_cls"] = losses["loss_proposal_cls"].float() * self.lw_proposal_cls
-        if config.stage2_box_reg:
-            losses["loss_box_reg"] = losses["loss_box_reg"].float() * self.lw_box_reg
+        losses["loss_box_reg"] = losses["loss_box_reg"].float() * self.lw_box_reg
         losses["loss_box_reid"] = losses["loss_box_reid"].float() * self.lw_box_reid
         return losses
 
@@ -234,6 +233,13 @@ class SeqRoIHeads(RoIHeads):
             boxes = self.get_boxes(proposal_regs, proposals, image_shapes)
             boxes = [boxes_per_image.detach() for boxes_per_image in boxes]
             boxes, _, box_pid_labels, box_reg_targets = self.select_training_samples(boxes, targets)
+            num_box_samples = sum(len(b) for b in boxes)
+            if config.s2_pos_only:
+                # Background boxes carry no stage-2 loss term (loss_box_reg sums over positives): drop them before the heads.
+                keep = [y > 0 for y in box_pid_labels]
+                boxes = [b[k] for b, k in zip(boxes, keep)]
+                box_pid_labels = [y[k] for y, k in zip(box_pid_labels, keep)]
+                box_reg_targets = [t[k] for t, k in zip(box_reg_targets, keep)]
         else:
             # invoke the postprocess method inherited from parent class to process proposals
             boxes, scores, _ = self.postprocess_proposals(
@@ -264,7 +270,7 @@ class SeqRoIHeads(RoIHeads):
                 box_features = self.reid_head(box_features)
             if config.multi_part_matching:
                 box_features.update(mps_feat_dict)
-            box_regs = self.box_predictor(box_features[config.roi_head_box_feat[2]]) if config.stage2_box_reg else None
+            box_regs = self.box_predictor(box_features[config.roi_head_box_feat[2]])
             if not self.training and query_img_as_gallery:
                 # CBGM: When regarding the query image as gallery, GT boxes may be excluded from detected boxes. To avoid this, we compulsorily include GT in the detection results.
                 # Additionally, CWS should be disabled as the confidences of these people in query image are 1.
@@ -284,7 +290,7 @@ class SeqRoIHeads(RoIHeads):
             # 0 detections. The 0-detection fallback (after postprocess_proposals) fills boxes from
             # targets whenever targets is provided, so this branch is reached only by a pure gallery
             # image (targets is None) with no person detected -> return an empty result.
-            # (eval-only; training never hits boxes==0 due to fixed-size sampling.)
+            # (eval-only; training keeps >= 1 stage-2 box per image: fixed-size sampling, or with s2_pos_only its GT boxes as positives.)
             assert not self.training
             device = boxes[0].device
             return [dict(boxes=torch.zeros(0, 4, device=device), labels=torch.zeros(0, device=device),
@@ -303,6 +309,7 @@ class SeqRoIHeads(RoIHeads):
                 box_regs,
                 box_labels,
                 box_reg_targets,
+                num_box_samples,
             )
             loss_box_reid = self.reid_loss(box_embeddings, box_pid_labels)
             losses.update(loss_box_reid=loss_box_reid)
@@ -367,12 +374,8 @@ class SeqRoIHeads(RoIHeads):
         device = embeddings.device
 
         boxes_per_image = [len(boxes_in_image) for boxes_in_image in proposals]
-        if box_regression is None:
-            # second box regression off: the given (stage-1 refined) boxes are final
-            pred_boxes = torch.cat(proposals)
-        else:
-            # keep the person column of the two-class decode
-            pred_boxes = self.box_coder.decode(box_regression, proposals)[:, 1]
+        # keep the person column of the two-class decode
+        pred_boxes = self.box_coder.decode(box_regression, proposals)[:, 1]
 
         # Fist Classification Score (FCS) — concat per-image scores to align with the full
         # embeddings/pred_boxes batch (equivalent to fcs[0] when batch_size_test == 1).

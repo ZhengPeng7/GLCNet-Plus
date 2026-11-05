@@ -11,7 +11,7 @@ from utils.utils import write_json
 from configs import config
 
 
-CPU_COUNT = 8
+CPU_COUNT = config.cpu_cores  # ranking / AP worker processes = the standard environment's cores (configs/misc.py)
 
 def _compute_iou(a, b):
     x1 = max(a[0], b[0])

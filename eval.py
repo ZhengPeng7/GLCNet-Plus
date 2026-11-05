@@ -215,7 +215,8 @@ def evaluate_performance(
 def build_eval_record(metrics, run_dir, ckpt=None, use_cbgm=False, epoch=None, source="eval"):
     """One JSONL row: the metrics plus provenance fields (e.g. git sha, config digest, eval protocol).
 
-    `source` is 'train' for the per-epoch inline evaluation and 'eval' for a standalone run.
+    `source` is 'train' for the per-epoch inline evaluation and 'eval' for a standalone run. In eval_results.jsonl the
+    one 'train' row is the run's result row: train.py writes it at the end of training, from the best epoch's evaluation.
     """
     record = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),

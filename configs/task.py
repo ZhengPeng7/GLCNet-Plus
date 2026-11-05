@@ -12,8 +12,9 @@ class ConfigTask:
                 'data_dir': 'cuhk_sysu',
                 'lut_size': 5532,
                 'cq_size': 5000,
-                'max_epochs': 15,
+                'max_epochs': 12,
                 'multistep_milestones': [8],
+                'eval_start_epoch': 8,
             },
             'PRW': {
                 'data_dir': 'prw',
@@ -23,6 +24,7 @@ class ConfigTask:
                 'cq_size': 500,
                 'max_epochs': 12,
                 'multistep_milestones': [6],
+                'eval_start_epoch': 8,
             },
             'MVN': {
                 'data_dir': 'MovieNet-PS',
@@ -30,6 +32,7 @@ class ConfigTask:
                 'cq_size': 3000,
                 'max_epochs': 30,
                 'multistep_milestones': [20],
+                'eval_start_epoch': 20,
                 'min_size': 900,
                 'max_size': 1500,
             },
@@ -45,6 +48,11 @@ class ConfigTask:
         self.cq_size = task_cfg['cq_size']
         self.max_epochs = task_cfg['max_epochs']
         self.multistep_milestones = task_cfg['multistep_milestones']
+        # First training-time eval epoch, required per dataset; -N = the last N epochs (all of them when N >= max_epochs).
+        # train.py still evaluates at least the last 4 epochs and, on MVN, every 5th epoch.
+        start = task_cfg['eval_start_epoch']
+        assert start != 0, 'eval_start_epoch: use a positive epoch, or -N for the last N epochs'
+        self.eval_start_epoch = start if start > 0 else self.max_epochs + start + 1
         self.input_min_size = task_cfg.get('min_size', 900)
         self.input_max_size = task_cfg.get('max_size', 1500)
         self.output_dir = 'ckpts/tmp'  # Default, overridden by --ckpt_dir

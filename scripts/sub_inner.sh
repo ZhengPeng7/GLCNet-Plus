@@ -1,6 +1,6 @@
 #!/bin/bash
-# Runs INSIDE the submitted cluster job (see sub.sh): H-cluster env, train + queued no-CBGM standalone eval
-# (+ CBGM eval of epoch_best with --cbgm), console copied beside the cell, then the job deletes its own rjob record.
+# Runs INSIDE the submitted cluster job (see sub.sh): H-cluster env, train (train.py writes each run's result row; --cbgm
+# adds a CBGM eval of epoch_best.pth: needs save_best_ckpt = True), console beside the cell, then the job self-deletes.
 devices=${1}
 N_RUNS=${2:-1}
 task_name=${3:-$(basename "$(pwd)")}
@@ -20,17 +20,17 @@ conda activate cv
 export TORCH_HOME=${p2p}/weights/cv/torch_home
 
 # idle only: a re-created attempt (platform restart after a preemption) starts clean (prepare exit 4: its finished runs
-# are kept, train_test.sh only evaluates them); on exit 3 (a previous attempt failed on its own) or any other prepare
+# are kept, train_test.sh skips them); on exit 3 (a previous attempt failed on its own) or any other prepare
 # error nothing is trained and the job record is removed, so restarts stop.
 if [ "${RJOB_MODE}" = "idle" ]; then
     echo "[sub_inner] mode=idle"
     task=$(python3 -m configs --print_task)
-    bash scripts/sub_prepare_attempt.sh "${task_name}" "${task}" "${console_log}" "${N_RUNS}"
+    bash scripts/sub_idle_prepare_attempt.sh "${task_name}" "${task}" "${console_log}" "${N_RUNS}"
     prepare_status=$?
     if [ ${prepare_status} -eq 4 ]; then
         export RJOB_RECREATED_ATTEMPT=1
     elif [ ${prepare_status} -ne 0 ]; then
-        echo "[sub_inner] not training (sub_prepare_attempt exit ${prepare_status}) end=$(date)"
+        echo "[sub_inner] not training (sub_idle_prepare_attempt exit ${prepare_status}) end=$(date)"
         [ ${prepare_status} -eq 3 ] || echo "exit ${prepare_status} $(date)" > "FAILED_${console_log%.log}.txt"
         sync
         [ -n "${KUBEBRAIN_RJOB_NAME}" ] && ${p2p}/miniconda3/bin/rjob delete "${KUBEBRAIN_RJOB_NAME}"
@@ -38,12 +38,12 @@ if [ "${RJOB_MODE}" = "idle" ]; then
     fi
 fi
 
-EVAL_BLOCKING=1 bash scripts/train_test.sh ${devices} ${N_RUNS} ${task_name}
+bash scripts/train_test.sh ${devices} ${N_RUNS} ${task_name}
 status=$?
 if [ ${status} -eq 0 ] && [ -n "${cbgm_flag}" ]; then
     for run_id in $(seq 0 $((N_RUNS - 1))); do
         method="${task_name}$( [ ${run_id} -gt 0 ] && echo "_${run_id}" )"
-        # A re-created attempt skips a CBGM evaluation that already wrote its result row (same rule as train_test.sh).
+        # A re-created attempt skips a CBGM evaluation that already wrote its result row.
         if [ "${RJOB_RECREATED_ATTEMPT:-0}" = 1 ] && grep -qs '"cbgm": true.*"ckpt": "[^"]*/epoch_best.pth".*"error": null' "ckpts/${method}_${task}/eval_results.jsonl"; then
             echo "[sub_inner] CBGM eval ${method} already recorded, skipped"
         else

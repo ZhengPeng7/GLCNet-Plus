@@ -27,9 +27,8 @@ accelerator = accelerate.Accelerator(
     gradient_accumulation_steps=1,
     kwargs_handlers=[
         accelerate.utils.InitProcessGroupKwargs(backend="nccl", timeout=datetime.timedelta(seconds=3600)),
-        # broadcast_buffers=False: OIM memory banks (lut/cq/header_cq) are kept in sync across ranks
-        # manually via all-gather in OIMLoss._update_banks; the default rank0 re-broadcast would
-        # instead DISCARD ranks 1..N's bank updates. All other buffers are identical across ranks.
+        # broadcast_buffers=False: the OIM banks (lut / cq / header_cq) are synced by the all-gather in OIMLoss._update_banks;
+        # a rank-0 re-broadcast would drop ranks 1..N's updates. BN running stats are not synced; eval and epoch_best.pth use rank 0's.
         accelerate.utils.DistributedDataParallelKwargs(find_unused_parameters=False, broadcast_buffers=False)],
 )
 
@@ -113,6 +112,8 @@ def main(args):
     # Only train_loader is sharded across processes. gallery/query loaders stay full so the
     # main-process eval (below) sees the complete dataset on every process count (1 or N).
     train_loader, model, optimizer = accelerator.prepare(train_loader, model, optimizer)
+    if config.torch_compile:
+        model = torch.compile(model)
 
     # Build LR scheduler
     iters_per_epoch = len(train_loader)
@@ -165,11 +166,11 @@ def main(args):
             epoch >= epochs or
             (
                 epoch % config.eval_period == 0 and
-                epoch >= min(config.multistep_milestones[0], epochs-3)
+                epoch >= min(config.eval_start_epoch, epochs-3)
             ) or
             (
                 'MVN' in config.task and
-                (epoch % 5 == 0 or epoch >= min(config.multistep_milestones[0], epochs-10))
+                epoch % 5 == 0
             )
         ):
             # Eval (inference + metrics) runs on the main process only, over the full (un-sharded)
@@ -177,7 +178,7 @@ def main(args):
             # solo eval. Other ranks skip straight to the unconditional epoch barrier below.
             if accelerator.is_main_process:
                 metrics = evaluate_performance(
-                    accelerator.unwrap_model(model),
+                    accelerator.unwrap_model(model, keep_torch_compile=False),
                     gallery_loader,
                     query_loader,
                     device,
@@ -195,9 +196,10 @@ def main(args):
                     )
                 score = round(float(mAP + top1 * 0.5), 4)
                 if score > best_score:
-                    best_score, best_epoch, best_mAP, best_top1 = score, epoch, mAP, top1
+                    best_score, best_epoch, best_mAP, best_top1, best_metrics = score, epoch, mAP, top1, metrics
                     main_logger.log(f'New best! Epoch {epoch}: mAP={mAP:.4f}, top-1={top1:.4f}, score={score:.4f}')
-                    torch.save(accelerator.unwrap_model(model).state_dict(), os.path.join(output_dir, "epoch_best.pth"))
+                    if config.save_best_ckpt:
+                        torch.save(accelerator.unwrap_model(model, keep_torch_compile=False).state_dict(), os.path.join(output_dir, "epoch_best.pth"))
                 else:
                     main_logger.log(f'Epoch {epoch}: mAP={mAP:.4f}, top-1={top1:.4f}, score={score:.4f} (best: Epoch {best_epoch}, score={best_score:.4f})')
         accelerator.wait_for_everyone()
@@ -205,6 +207,16 @@ def main(args):
     if tb_writer:
         tb_writer.close()
     accelerator.end_training()
+    # The run's result row = the one source 'train' row of eval_results.jsonl; written before "Total training time",
+    # since a re-created idle attempt keeps (and never trains again) a run whose training.log has that line.
+    if accelerator.is_main_process and config.results_log_enabled:
+        if best_epoch == 0:
+            raise RuntimeError('no evaluation scored above 0: no best epoch, no result row')
+        append_jsonl(
+            build_eval_record(best_metrics, output_dir, ckpt=os.path.join(output_dir, "epoch_best.pth") if config.save_best_ckpt else None,
+                              use_cbgm=use_cbgm, epoch=best_epoch, source="train"),
+            os.path.join(output_dir, "eval_results.jsonl"),
+        )
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     main_logger.log(f"Total training time {total_time_str}")

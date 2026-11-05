@@ -1,8 +1,9 @@
 """Collect GLCNet evaluation results from one or more directories into ranked and averaged tables.
 
-Reads the JSONL rows written by eval.py (`eval_results.jsonl`) and train.py's per-epoch inline
-evaluation (`epochs_eval.jsonl`), found by walking every given path. Any number of paths is
-accepted -- a single run dir, a cell, a whole experiment group, or a mix.
+Reads the JSONL rows of `eval_results.jsonl` (each run's result row, written by train.py at the end of
+training, plus any standalone eval.py rows) and `epochs_eval.jsonl` (train.py's per-epoch inline evaluation),
+found by walking every given path. Any number of paths is accepted -- a single run dir, a cell, a whole
+experiment group, or a mix.
 
 Two views are produced:
   * ranking  -- one row per run (its best evaluation by the ranking metric), sorted best first
@@ -155,7 +156,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('roots', nargs='+', help='Any number of dirs (or jsonl files) to scan.')
     parser.add_argument('--source', choices=['eval', 'train', 'both'], default='eval',
-                        help="'eval' = standalone evaluations, 'train' = per-epoch inline evals.")
+                        help="'eval' = eval_results.jsonl (each run's result row from train.py + standalone eval.py rows), "
+                             "'train' = per-epoch inline evals.")
     parser.add_argument('--metric', default='mAP', choices=METRICS, help='Ranking metric.')
     parser.add_argument('--group-by', default='cell', choices=['cell', 'method', 'task'],
                         help='What repeated runs are averaged over.')

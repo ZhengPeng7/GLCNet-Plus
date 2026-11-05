@@ -171,14 +171,21 @@ def append_jsonl(record, fpath):
 def git_short_sha(path=None):
     """Short HEAD sha of the repo containing `path`, plus `-dirty` if tracked files differ, or None.
 
+    A cell copy has no .git: its source_commit.txt (scripts/make_a_copy.sh; there dirty also counts untracked files)
+    gives the commit it was copied from, in the same '<sha7>[-dirty]' form.
     Best-effort provenance only: a missing git, a detached worktree or a non-repo copy must
     never break an evaluation, so failures degrade to None instead of raising.
     """
+    root = path or osp.dirname(osp.dirname(osp.abspath(__file__)))
     try:
+        src = osp.join(root, 'source_commit.txt')
+        if osp.exists(src):
+            with open(src) as f:
+                sha, dirty = f.read().split()[:2]
+            return sha[:7] + ('-dirty' if dirty == 'dirty=1' else '')
         out = subprocess.run(
             ["git", "describe", "--always", "--dirty", "--abbrev=7"],
-            cwd=path or osp.dirname(osp.dirname(osp.abspath(__file__))),
-            capture_output=True, text=True, timeout=10,
+            cwd=root, capture_output=True, text=True, timeout=10,
         )
         return out.stdout.strip() or None
     except Exception:

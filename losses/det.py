@@ -10,6 +10,7 @@ def detection_losses(
     box_regs,
     box_labels,
     box_reg_targets,
+    num_box_samples,
 ):
     proposal_labels = torch.cat(proposal_labels, dim=0)
     box_labels = torch.cat(box_labels, dim=0)
@@ -35,17 +36,17 @@ def detection_losses(
     loss_proposal_reg = loss_proposal_reg / proposal_labels.numel()
 
     losses = dict(loss_proposal_cls=loss_proposal_cls, loss_proposal_reg=loss_proposal_reg)
-    if box_regs is not None:
-        sampled_pos_inds_subset = torch.nonzero(box_labels > 0).squeeze(1)
-        labels_pos = box_labels[sampled_pos_inds_subset]
-        N = box_regs.size(0)
-        box_regs = box_regs.reshape(N, -1, 4)
+    sampled_pos_inds_subset = torch.nonzero(box_labels > 0).squeeze(1)
+    labels_pos = box_labels[sampled_pos_inds_subset]
+    N = box_regs.size(0)
+    box_regs = box_regs.reshape(N, -1, 4)
 
-        # Cast to float32 for numerical stability with bf16/fp16
-        loss_box_reg = F.smooth_l1_loss(
-            box_regs[sampled_pos_inds_subset, labels_pos].float(),
-            box_reg_targets[sampled_pos_inds_subset].float(),
-            reduction="sum",
-        )
-        losses['loss_box_reg'] = loss_box_reg / box_labels.numel()
+    # Cast to float32 for numerical stability with bf16/fp16
+    loss_box_reg = F.smooth_l1_loss(
+        box_regs[sampled_pos_inds_subset, labels_pos].float(),
+        box_reg_targets[sampled_pos_inds_subset].float(),
+        reduction="sum",
+    )
+    # The stage-2 sample size counted before s2_pos_only drops the background boxes (= box_labels.numel() when off).
+    losses['loss_box_reg'] = loss_box_reg / num_box_samples
     return losses
