@@ -50,9 +50,15 @@ class OIMLoss(nn.Module):
         # header_cq: circular-queue write pointer. Stays consistent across DDP ranks because every
         # rank applies the IDENTICAL all-gathered bank update in _update_banks (not via broadcast_buffers).
         self.register_buffer("header_cq", torch.zeros((), dtype=torch.long))
+        if config.companion_enabled:
+            # Companion memories, row-aligned with lut / cq, one leading slot per segment; fp32 and never re-normalised
+            # (glcnet.py SeqRoIHeads).
+            shape = (len(config.companion_segments), config.companion_segment_len)
+            self.register_buffer("lut_z", torch.zeros(shape[0], self.num_pids, shape[1]))
+            self.register_buffer("cq_z", torch.zeros(shape[0], self.num_unlabeled, shape[1]))
         self.ignore_index = 5554
 
-    def _update_banks(self, inputs, label):
+    def _update_banks(self, inputs, label, ctx=None):
         """Update lut (labeled momentum) and cq (unlabeled circular queue) from this step's samples.
         Under DDP every rank all-gathers all ranks' (features, labels) and applies the SAME global
         update, so all bank copies stay byte-identical across ranks (broadcast_buffers then unneeded);
@@ -60,6 +66,9 @@ class OIMLoss(nn.Module):
         affects grad_inputs (which is computed from the pre-update [lut; cq] snapshot)."""
         with torch.no_grad():
             x_all = inputs.detach()
+            if ctx is not None:
+                # Companion rows ride with their embeddings (one all-gather keeps them aligned); fp32 holds both exactly.
+                x_all = torch.cat([x_all.float(), ctx.detach().float()], dim=1)
             y_all = label.detach()
             if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
                 ws = dist.get_world_size()
@@ -69,7 +78,7 @@ class OIMLoss(nn.Module):
                 dist.all_gather(ns, n)
                 sizes = [int(s.item()) for s in ns]
                 m = max(max(sizes), 1)
-                xp = x_all.new_zeros(m, self.num_features)
+                xp = x_all.new_zeros(m, x_all.size(1))
                 xp[: x_all.size(0)] = x_all
                 yp = y_all.new_full((m,), -1)
                 yp[: y_all.size(0)] = y_all
@@ -82,17 +91,27 @@ class OIMLoss(nn.Module):
                 y_all = torch.cat([ys[r][: sizes[r]] for r in range(ws)], dim=0)
             # Host-side labels: a CUDA 0-dim `y` would force one GPU->CPU sync per sample below.
             for x, y in zip(x_all, y_all.tolist()):
+                if ctx is not None:
+                    x, z = x[: self.num_features], x[self.num_features:].view(self.lut_z.size(0), -1)
                 if y < self.num_pids:
                     # Compute in float32 for numerical stability with bf16/fp16
                     v = self.momentum * self.lut[y].float() + (1.0 - self.momentum) * x.float()
                     # Use larger clamp value (1e-4) for bf16 stability
                     self.lut[y] = (v / v.norm().clamp(min=1e-4)).to(self.lut.dtype)
+                    if ctx is not None:
+                        # Same momentum, no re-normalisation: inconsistent companions shrink the row instead of
+                        # becoming a noise unit vector.
+                        self.lut_z[:, y] = self.momentum * self.lut_z[:, y] + (1.0 - self.momentum) * z
                 else:
                     h = int(self.header_cq)
                     self.cq[h] = x.to(self.cq.dtype)
+                    if ctx is not None:
+                        self.cq_z[:, h] = z
                     self.header_cq.fill_((h + 1) % self.num_unlabeled)
 
-    def forward(self, inputs, roi_label):
+    def forward(self, inputs, roi_label, ctx=None, ctx_scale=None):
+        """ctx / ctx_scale (companion segments only): per segment, companion rows aligned with `inputs` and its gamma;
+        each adds gamma * <ctx, [lut_z; cq_z]> to every logit before the OIM scalar."""
         # merge into one batch, background label = 0
         targets = torch.cat(roi_label)
         label = targets - 1  # background label = -1
@@ -104,6 +123,10 @@ class OIMLoss(nn.Module):
         # snapshot the memory bank (cat -> new tensor); the post-loss in-place update below leaves it untouched
         lut_cq = torch.cat([self.lut, self.cq], dim=0)
         projected = OIM.apply(inputs, lut_cq)
+        if ctx is not None:
+            ctx = [c[inds] for c in ctx]
+            for i, (c, scale) in enumerate(zip(ctx, ctx_scale)):
+                projected = projected + scale * OIM.apply(c, torch.cat([self.lut_z[i], self.cq_z[i]], dim=0))
         projected *= self.oim_scalar
 
         # the return value of cross_entropy() in pytorch was changed from `0.0 to nan` when target.numel() == 0.
@@ -116,5 +139,5 @@ class OIMLoss(nn.Module):
             loss_oim = F.cross_entropy(projected.float(), label, ignore_index=self.ignore_index)
 
         # update the memory banks (DDP-synced via all-gather) AFTER the projection/loss
-        self._update_banks(inputs, label)
+        self._update_banks(inputs, label, torch.cat(ctx, dim=1) if ctx is not None else None)
         return loss_oim

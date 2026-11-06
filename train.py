@@ -27,7 +27,7 @@ accelerator = accelerate.Accelerator(
     gradient_accumulation_steps=1,
     kwargs_handlers=[
         accelerate.utils.InitProcessGroupKwargs(backend="nccl", timeout=datetime.timedelta(seconds=3600)),
-        # broadcast_buffers=False: the OIM banks (lut / cq / header_cq) are synced by the all-gather in OIMLoss._update_banks;
+        # broadcast_buffers=False: the OIM banks (lut / cq / header_cq; lut_z / cq_z with companion segments) are synced by the all-gather in OIMLoss._update_banks;
         # a rank-0 re-broadcast would drop ranks 1..N's updates. BN running stats are not synced; eval and epoch_best.pth use rank 0's.
         accelerate.utils.DistributedDataParallelKwargs(find_unused_parameters=False, broadcast_buffers=False)],
 )
@@ -157,10 +157,19 @@ def main(args):
     best_score, best_epoch, best_mAP, best_top1 = 0.0, 0, 0.0, 0.0
     for epoch in range(1, epochs+1):
         main_logger.log('Epoch {}:'.format(epoch))
+        if config.oim_xbm_multi_pos:
+            accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.xbm_loss.active.fill_(float(epoch >= config.xbm_start_epoch))
         train_one_epoch(model, optimizer, train_loader, epoch, output_dir, tb_writer, warmup_scheduler)
         # Classic semantics (matches SeqNet): step every epoch, so milestone N means
         # "decay after N epochs" regardless of warmup.
         lr_scheduler.step()
+        if config.companion_enabled:
+            # Every rank refreshes from its own LUT copy (kept identical by OIMLoss._update_banks); rank 0 logs. Multi-GPU has
+            # never run, so cross-rank equality of the refreshed basis is unverified.
+            roi_heads = accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads
+            roi_heads.refresh_companion_basis()
+            if accelerator.is_main_process:
+                main_logger.log(roi_heads.describe_companion())
 
         if(
             epoch >= epochs or

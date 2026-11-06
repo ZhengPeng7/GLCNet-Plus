@@ -60,7 +60,7 @@ There is no YACS or yaml config. All settings live in plain-Python files under `
 
 `bash ./scripts/train.sh GPU_IDS METHOD`
 
-Task is read from `configs/task.py`; the run's logs and JSONL result rows go to `ckpts/METHOD_TASK/`, and the best epoch's weights (`epoch_best.pth`) are saved there only with `self.save_best_ckpt = True` in `configs/misc.py` (default `False`: the best epoch is still tracked and its row still goes to `eval_results.jsonl`). Example: `bash ./scripts/train.sh 0 exp1` (multi-GPU: `bash ./scripts/train.sh 0,1,2,3 exp1`). The launcher refuses to start when `ckpts/METHOD_TASK/` already exists (exit 1): pick a new METHOD or move the old run directory away first.
+Task is read from `configs/task.py`; the run's logs and JSONL result rows go to `ckpts/METHOD_TASK/`, and the best epoch's weights (`epoch_best.pth`) are saved there only with `self.save_best_ckpt = True` in `configs/misc.py` (default `False`: the best epoch is still tracked and its row still goes to `eval_results.jsonl`). Example: `bash ./scripts/train.sh 0 exp1` (multi-GPU: `bash ./scripts/train.sh 0,1,2,3 exp1`; xbm is single-GPU only, so set `self.oim_xbm_multi_pos = False` in `configs/loss.py` first). The launcher refuses to start when `ckpts/METHOD_TASK/` already exists (exit 1): pick a new METHOD or move the old run directory away first.
 
 ### Eval
 

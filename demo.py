@@ -77,8 +77,8 @@ def main(args):
         detections = gallery_output["boxes"].cpu()
         gallery_feats = gallery_output["embeddings"]
 
-        # Compute pairwise cosine similarities in float32 for numerical stability
-        # which equals to inner-products, as features are already L2-normed.
+        # Pairwise inner products in float32 for numerical stability. Not cosine: gallery rows carry CWS, and with
+        # companion segments on the query is not unit-norm either.
         # squeeze(1) (not squeeze()) keeps the per-detection dim when only 1 person is detected.
         similarities = gallery_feats.float().mm(query_feat.float().view(-1, 1)).squeeze(1)
 

@@ -1,17 +1,21 @@
+import math
 from copy import deepcopy
+from itertools import combinations_with_replacement
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn import init
 from torch.utils.checkpoint import checkpoint
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 from torchvision.models.detection.roi_heads import RoIHeads
 from torchvision.models.detection.rpn import AnchorGenerator, RegionProposalNetwork, RPNHead
 from torchvision.models.detection.transform import GeneralizedRCNNTransform
-from torchvision.ops import MultiScaleRoIAlign
+from torchvision.ops import MultiScaleRoIAlign, roi_align
 from torchvision.ops import boxes as box_ops
 
 from losses.oim import OIMLoss
+from losses.xbm import XBMMultiPosLoss
 from losses.det import detection_losses
 from configs import config
 from models.modules import (
@@ -66,6 +70,9 @@ class GLCNet(nn.Module):
 
         if config.multi_part_matching:
             self.mps = MultiPartSpliter()
+            if config.mps_share_s1_block:
+                # After both trunks are built, so init draws the same RNG as with the switch off.
+                self.mps.shared_head.blocks[0] = box_head.block.blocks[0]
         roi_heads = SeqRoIHeads(
             # OIM
             num_pids=config.lut_size,
@@ -109,12 +116,13 @@ class GLCNet(nn.Module):
         self.lw_proposal_cls = config.lw_proposal_cls
         self.lw_box_reg = config.lw_box_reg
         self.lw_box_reid = config.lw_box_reid
+        self.lw_box_reid_xbm = config.lw_box_reid_xbm
 
     def inference(self, images, targets=None, query_img_as_gallery=False):
         """
         query_img_as_gallery: Set to True to detect all people in the query image.
             Meanwhile, the gt box should be the first of the detected boxes.
-            This option serves CBGM.
+            This option serves CBGM and the companion query route.
         """
         original_image_sizes = [img.shape[-2:] for img in images]
         images, targets = self.transform(images, targets)
@@ -124,10 +132,17 @@ class GLCNet(nn.Module):
             assert targets is not None
 
         if targets is not None and not query_img_as_gallery:
+            if config.companion_enabled:
+                # The query frame takes the query_img_as_gallery route (GT forced in at row 0, asserted in postprocess_boxes;
+                # no CWS), so the query person gets companion segments like a gallery person.
+                assert len(targets) == 1 and targets[0]["boxes"].shape[0] == 1, "companion segments: one GT box per call (eval_use_gt needs one GT box per gallery image)"
+                proposals, _ = self.rpn(images, features, targets)
+                detections, _ = self.roi_heads(features, proposals, images.image_sizes, targets, True)
+                return detections[0]["embeddings"][:1].split(1, 0)
             # with targets, inference on query boxes only.
             # query
             boxes = [t["boxes"] for t in targets]
-            box_features = self.roi_heads.box_roi_pool(features, boxes, images.image_sizes)
+            box_features = self.roi_heads.roi_pool(features, boxes, images.image_sizes)
             if config.multi_part_matching:
                 mps_feat_dict = self.mps(box_features)
             box_features = self.roi_heads.reid_head(box_features)
@@ -173,7 +188,17 @@ class GLCNet(nn.Module):
         losses["loss_proposal_cls"] = losses["loss_proposal_cls"].float() * self.lw_proposal_cls
         losses["loss_box_reg"] = losses["loss_box_reg"].float() * self.lw_box_reg
         losses["loss_box_reid"] = losses["loss_box_reid"].float() * self.lw_box_reid
+        if config.oim_xbm_multi_pos:
+            losses["loss_box_reid_xbm"] = losses["loss_box_reid_xbm"].float() * self.lw_box_reid_xbm
         return losses
+
+
+def companion_monomials(rank, d):
+    """Sorted degree-d index multisets over `rank` variables (combinations_with_replacement order) and their
+    sqrt(d! / prod(mult!)) weights, so that the weighted monomial map phi_d has <phi_d(a), phi_d(b)> == (a . b) ** d."""
+    idx = torch.tensor(list(combinations_with_replacement(range(rank), d)))
+    ratio = [math.factorial(d) // math.prod(math.factorial(row.count(v)) for v in set(row)) for row in idx.tolist()]
+    return idx, torch.tensor(ratio, dtype=torch.float32).sqrt()
 
 
 class SeqRoIHeads(RoIHeads):
@@ -190,8 +215,8 @@ class SeqRoIHeads(RoIHeads):
         **kwargs
     ):
         super(SeqRoIHeads, self).__init__(*args, **kwargs)
-        featmap_names = list(config.roi_head_feats[2])
-        in_channels = list(config.roi_head_channels[2])
+        featmap_names = list(config.nae_feat_names)
+        in_channels = list(config.nae_in_channels)
         if config.multi_part_matching:
             self.mps = mps
             # Part feature names and channels come from the config (single source with MultiPartSpliter).
@@ -204,6 +229,16 @@ class SeqRoIHeads(RoIHeads):
             dim=config.nae_dims,
         )
         self.reid_loss = OIMLoss(self.embedding_head.dim_total, num_pids, num_cq_size, oim_momentum, oim_scalar)
+        if config.oim_xbm_multi_pos:
+            self.xbm_loss = XBMMultiPosLoss(self.embedding_head.dim_total, num_pids, config.xbm_size, oim_scalar, self.reid_loss.lut.dtype)
+        if config.companion_enabled:
+            # gamma = softplus(logit - bias): weight decay pulls each logit to 0, i.e. back to the initial gamma (0.160).
+            self.companion_logits = nn.ParameterList([nn.Parameter(torch.zeros(())) for _ in config.companion_segments])
+            # R stays all-zero until the first epoch-end LUT-PCA refresh, so every segment is exactly zero in epoch 1.
+            self.register_buffer("companion_basis", torch.zeros(config.companion_rank, self.embedding_head.dim_total))
+            idx, coef = companion_monomials(config.companion_rank, config.companion_degree)
+            self.register_buffer("companion_phi_index", idx, persistent=False)
+            self.register_buffer("companion_phi_coef", coef.unsqueeze(0), persistent=False)
         self.faster_rcnn_predictor = faster_rcnn_predictor
         self.reid_head = reid_head
         # rename the method inherited from parent class
@@ -223,7 +258,7 @@ class SeqRoIHeads(RoIHeads):
             )
 
         # ------------------- Faster R-CNN head ------------------ #
-        proposal_features = self.box_roi_pool(features, proposals, image_shapes)
+        proposal_features = self.roi_pool(features, proposals, image_shapes)
         proposal_features = self.box_head(proposal_features)
         proposal_cls_scores, proposal_regs = self.faster_rcnn_predictor(
             proposal_features[config.roi_head_box_feat[1]]
@@ -232,7 +267,7 @@ class SeqRoIHeads(RoIHeads):
         if self.training:
             boxes = self.get_boxes(proposal_regs, proposals, image_shapes)
             boxes = [boxes_per_image.detach() for boxes_per_image in boxes]
-            boxes, _, box_pid_labels, box_reg_targets = self.select_training_samples(boxes, targets)
+            boxes, box_matched_idxs, box_pid_labels, box_reg_targets = self.select_training_samples(boxes, targets)
             num_box_samples = sum(len(b) for b in boxes)
             if config.s2_pos_only:
                 # Background boxes carry no stage-2 loss term (loss_box_reg sums over positives): drop them before the heads.
@@ -240,12 +275,14 @@ class SeqRoIHeads(RoIHeads):
                 boxes = [b[k] for b, k in zip(boxes, keep)]
                 box_pid_labels = [y[k] for y, k in zip(box_pid_labels, keep)]
                 box_reg_targets = [t[k] for t, k in zip(box_reg_targets, keep)]
+                if config.companion_enabled:
+                    box_matched_idxs = [m[k] for m, k in zip(box_matched_idxs, keep)]
         else:
             # invoke the postprocess method inherited from parent class to process proposals
             boxes, scores, _ = self.postprocess_proposals(
                 proposal_cls_scores, proposal_regs, proposals, image_shapes
             )
-            # 0-detection fallback for CBGM's query_img_as_gallery: with no detection, the query box becomes the
+            # 0-detection fallback for query_img_as_gallery (CBGM, companion query route): with no detection, the query box becomes the
             # detection (score 0); postprocess_boxes then keeps only the force-included GT that eval.py checks first.
             if targets is not None and boxes[0].shape[0] == 0:
                 boxes = [t["boxes"] for t in targets]
@@ -257,7 +294,7 @@ class SeqRoIHeads(RoIHeads):
         if boxes[0].shape[0] > 0:
             # --------------------- Baseline head -------------------- #
             # Basic forward process.
-            box_features = self.box_roi_pool(features, boxes, image_shapes)
+            box_features = self.roi_pool(features, boxes, image_shapes)
             if config.multi_part_matching:
                 # box_features: (num_boxes, res3_channels, roi_pool_output_size, roi_pool_output_size)
                 if self.training and config.gradient_checkpointing:
@@ -272,11 +309,11 @@ class SeqRoIHeads(RoIHeads):
                 box_features.update(mps_feat_dict)
             box_regs = self.box_predictor(box_features[config.roi_head_box_feat[2]])
             if not self.training and query_img_as_gallery:
-                # CBGM: When regarding the query image as gallery, GT boxes may be excluded from detected boxes. To avoid this, we compulsorily include GT in the detection results.
+                # CBGM and the companion query route: When regarding the query image as gallery, GT boxes may be excluded from detected boxes. To avoid this, we compulsorily include GT in the detection results.
                 # Additionally, CWS should be disabled as the confidences of these people in query image are 1.
                 cws = False
                 gt_boxes = [targets[0]["boxes"]]
-                gt_box_features = self.box_roi_pool(features, gt_boxes, image_shapes)
+                gt_box_features = self.roi_pool(features, gt_boxes, image_shapes)
                 if config.multi_part_matching:
                     mps_feat_dict = self.mps(gt_box_features)
                 gt_box_features = self.reid_head(gt_box_features)
@@ -295,7 +332,8 @@ class SeqRoIHeads(RoIHeads):
             device = boxes[0].device
             return [dict(boxes=torch.zeros(0, 4, device=device), labels=torch.zeros(0, device=device),
                          scores=torch.zeros(0, device=device),
-                         embeddings=torch.zeros(0, self.embedding_head.dim_total, device=device))], []
+                         embeddings=torch.zeros(0, self.embedding_head.dim_total + config.companion_embedding_len,
+                                                device=device))], []
 
         result, losses = [], {}
         if self.training:
@@ -311,8 +349,16 @@ class SeqRoIHeads(RoIHeads):
                 box_reg_targets,
                 num_box_samples,
             )
-            loss_box_reid = self.reid_loss(box_embeddings, box_pid_labels)
+            if config.companion_enabled:
+                companions = self.companion_train(box_embeddings, box_matched_idxs, box_pid_labels, targets)
+                loss_box_reid = self.reid_loss(box_embeddings, box_pid_labels, companions, self.companion_gammas())
+            else:
+                loss_box_reid = self.reid_loss(box_embeddings, box_pid_labels)
             losses.update(loss_box_reid=loss_box_reid)
+            if config.oim_xbm_multi_pos:
+                # Own embedding only: the companion segments enter OIM as separate terms and are appended at test time.
+                box_frame_ids = torch.cat([t["frame_id"].expand(len(y)) for t, y in zip(targets, box_pid_labels)])
+                losses.update(loss_box_reid_xbm=self.xbm_loss(box_embeddings, box_pid_labels, box_frame_ids))
             # the return value of cross_entropy() in pytorch was changed from `0.0 to nan` when target.numel() == 0.
             # reference: https://github.com/pytorch/pytorch/issues/50224
         else:
@@ -339,6 +385,106 @@ class SeqRoIHeads(RoIHeads):
                     )
                 )
         return result, losses
+
+    def companion_gammas(self):
+        """One gamma per companion segment, in config.companion_segments order."""
+        return [F.softplus(logit - config.companion_gamma_bias) for logit in self.companion_logits]
+
+    def companion_phi(self, a):
+        """Degree-d map of the projected rows: sqrt(d! / prod(mult!)) * prod of a over each sorted index multiset, so
+        <phi(a), phi(b)> == (a . b) ** d (d = config.companion_degree)."""
+        p = self.companion_phi_coef
+        for col in self.companion_phi_index.t():
+            p = p * a[:, col]
+        return p
+
+    def companion_mu(self):
+        """Mean LUT row (removes the "more people, higher score" offset)."""
+        return self.reid_loss.lut.float().mean(0)
+
+    def companion_near(self, boxes_self, boxes_other):
+        """(n, m) near mask: the companion's centre within companion_near_dx_over_h own-box heights horizontally and
+        its height within companion_near_log_h_ratio in log ratio."""
+        boxes_self, boxes_other = boxes_self.float(), boxes_other.float()
+        h_self = (boxes_self[:, 3] - boxes_self[:, 1]).unsqueeze(1)
+        dx = ((boxes_other[:, 0] + boxes_other[:, 2]) * 0.5 - (boxes_self[:, 0] + boxes_self[:, 2]).unsqueeze(1) * 0.5).abs()
+        log_ratio = ((boxes_other[:, 3] - boxes_other[:, 1]).log() - h_self.log()).abs()
+        return (dx / h_self < config.companion_near_dx_over_h) & (log_ratio < config.companion_near_log_h_ratio)
+
+    def companion_train(self, embeddings, matched_idxs, pid_labels, targets):
+        """Training companion segments (fp32): per image, phi of every sampled GT person's mean positive-box embedding
+        (minus mu) in the basis, summed over the OTHER persons ('all') or the near ones ('near'), L2-normalised; zero for
+        background / no companion. GT companions carry weight 1."""
+        mu = self.companion_mu()
+        out = [[] for _ in config.companion_segments]
+        with torch.autocast(device_type=embeddings.device.type, enabled=False):
+            for e, m, y, t in zip(embeddings.float().split([len(y) for y in pid_labels]), matched_idxs, pid_labels, targets):
+                fg = y > 0
+                a = F.one_hot(m, len(t["boxes"])).float() * fg.float().unsqueeze(1)    # (n, G): positive row -> its GT
+                cnt = a.sum(0)
+                d = (a.t() @ e / cnt.clamp(min=1).unsqueeze(1) - mu) * (cnt > 0).float().unsqueeze(1)
+                p = self.companion_phi(d @ self.companion_basis.t())    # (G, segment_len); phi of an absent GT is 0
+                for name, rows in zip(config.companion_segments, out):
+                    if name == 'all':
+                        c, has = p.sum(0, keepdim=True) - p[m], fg & ((cnt > 0).sum() > 1)
+                    else:
+                        near = self.companion_near(t["boxes"], t["boxes"]) & (cnt > 0).unsqueeze(0)
+                        near.fill_diagonal_(False)
+                        c, has = near[m].float() @ p, fg & near[m].any(1)
+                    rows.append(torch.where(has.unsqueeze(1), F.normalize(c, dim=1), torch.zeros_like(c)))
+        return [torch.cat(rows) for rows in out]
+
+    def companion_infer(self, embeddings, boxes, scores):
+        """Test-time companion segments of one image, each times sqrt(its gamma): phi of the image's other final
+        detections (IoU < the RoI foreground threshold; 'near' adds the near mask), score-weighted, L2-normalised; zero
+        when none qualifies."""
+        mu = self.companion_mu()
+        other = box_ops.box_iou(boxes.float(), boxes.float()) < config.roi_head_pos_thresh_train
+        masks = [other if name == 'all' else other & self.companion_near(boxes, boxes) for name in config.companion_segments]
+        with torch.autocast(device_type=embeddings.device.type, enabled=False):
+            # Cubing the projection needs fp32: an active bf16 autocast would re-intercept these matmuls.
+            p = self.companion_phi((embeddings.float() - mu) @ self.companion_basis.t())
+            out = []
+            for mask, gamma in zip(masks, self.companion_gammas()):
+                c = (mask.float() * scores.float().unsqueeze(0)) @ p
+                c = torch.where(mask.any(1, keepdim=True), F.normalize(c, dim=1), torch.zeros_like(c))
+                out.append(c * gamma.sqrt())
+            return torch.cat(out, dim=1)
+
+    @torch.no_grad()
+    def refresh_companion_basis(self):
+        """Epoch-end LUT-PCA refresh: R = the top right singular vectors of the mean-removed LUT, Procrustes-rotated onto
+        the previous R (kernel values only see R's row space; epoch 1 also rotates onto the all-zero R)."""
+        lut = self.reid_loss.lut.float()
+        basis = torch.linalg.svd(lut - lut.mean(0), full_matrices=False)[2][: config.companion_rank]
+        u, _, vh = torch.linalg.svd(self.companion_basis @ basis.t())
+        self.companion_basis.copy_((u @ vh) @ basis)
+
+    def describe_companion(self):
+        """One training.log line per epoch: per segment gamma, written companion-memory rows and their mean norm."""
+        parts = []
+        for i, (name, gamma) in enumerate(zip(config.companion_segments, self.companion_gammas())):
+            n = self.reid_loss.lut_z[i].norm(dim=1)
+            rows = int((n > 0).sum())
+            parts.append(f'{name}: gamma={gamma.item():.5f} lut_z_rows={rows} lut_z_mean_norm={n.sum().item() / max(rows, 1):.4f}')
+        return f'companion: {" | ".join(parts)} basis_norm={self.companion_basis.norm().item():.4f}'
+
+    def roi_pool(self, features, boxes, image_shapes):
+        # Every box_roi_pool call site goes through here; scope 'all' makes it aligned.
+        if config.roi_align_aligned_scope == 'all':
+            return self.aligned_roi_pool(features, boxes)
+        return self.box_roi_pool(features, boxes, image_shapes)
+
+    def aligned_roi_pool(self, features, boxes):
+        # box_roi_pool's level and geometry with roi_align(aligned=True): torchvision's pooler (aligned=False) has no such option.
+        return roi_align(
+            features[self.box_roi_pool.featmap_names[0]],
+            boxes,
+            output_size=self.box_roi_pool.output_size,
+            spatial_scale=config.roi_pool_spatial_scale,
+            sampling_ratio=self.box_roi_pool.sampling_ratio,
+            aligned=True,
+        )
 
     def get_boxes(self, box_regression, proposals, image_shapes):
         """
@@ -380,7 +526,7 @@ class SeqRoIHeads(RoIHeads):
         # Fist Classification Score (FCS) — concat per-image scores to align with the full
         # embeddings/pred_boxes batch (equivalent to fcs[0] when batch_size_test == 1).
         pred_scores = torch.cat(fcs)
-        if cws:
+        if cws and not config.companion_enabled:    # companion: CWS moves after the companion segments below
             # Confidence Weighted Similarity (CWS) - compute in float32 for numerical stability
             embeddings = embeddings.float() * pred_scores.view(-1, 1).float()
 
@@ -439,12 +585,20 @@ class SeqRoIHeads(RoIHeads):
             keep = box_ops.batched_nms(boxes.float(), scores.float(), labels, self.nms_thresh)
             # keep only topk scoring predictions
             keep = keep[: self.detections_per_img]
+            if gt_det is not None and config.companion_enabled:
+                n_gt = gt_det["boxes"].shape[0]
+                assert torch.equal(keep[:n_gt], torch.arange(n_gt, device=keep.device)), "companion: GT rows must stay first"
             boxes, scores, labels, embeddings = (
                 boxes[keep],
                 scores[keep],
                 labels[keep],
                 embeddings[keep],
             )
+            if config.companion_enabled:
+                # Companions = this image's final detections, on the unit embeddings before CWS; then CWS on [e ; z].
+                embeddings = torch.cat([embeddings.float(), self.companion_infer(embeddings, boxes, scores)], dim=1)
+                if cws:
+                    embeddings = embeddings * scores.view(-1, 1).float()
 
             all_boxes.append(boxes)
             all_scores.append(scores)
@@ -483,13 +637,15 @@ class NormAwareEmbedding(nn.Module):
 
         # Use eps=1e-3 for bf16 compatibility (default 1e-5 is borderline)
         bn_eps = 1e-3
-        for ftname, in_channel, indv_dim in zip(self.featmap_names, self.in_channels, indv_dims):
+        built = [(None, c, w) for c, w in config.nae_discarded] + list(zip(self.featmap_names, self.in_channels, indv_dims))
+        for ftname, in_channel, indv_dim in built:
             proj = nn.Sequential(nn.Linear(in_channel, indv_dim), build_norm_layer_1d(indv_dim, eps=bn_eps))
             init.normal_(proj[0].weight, std=0.01)
             init.constant_(proj[0].bias, 0)
             init.normal_(proj[1].weight, std=0.01)
             init.constant_(proj[1].bias, 0)
-            self.projectors[ftname] = proj
+            if ftname is not None:  # a discarded segment (config.nae_discarded) is built only for its RNG draws
+                self.projectors[ftname] = proj
 
     def forward(self, featmaps):
         """
@@ -500,15 +656,14 @@ class NormAwareEmbedding(nn.Module):
             tensor of size (BatchSize, dim), L2 normalized embeddings.
         """
 
-        assert len(featmaps) == len(self.featmap_names)
+        assert set(self.featmap_names) <= set(featmaps)
         # During evaluation, keep embeddings in float32 for precision; during training, convert back to save memory
         cast_back_to_orig = self.training
         outputs = []
-        orig_dtype = None
-        for k, v in featmaps.items():
-            v = self._flatten_fc_input(v)
-            if orig_dtype is None:
-                orig_dtype = v.dtype
+        # The first input map's dtype (feat_res3: float32 under bf16 autocast), also when its segment is dropped.
+        orig_dtype = next(iter(featmaps.values())).dtype
+        for k in self.featmap_names:
+            v = self._flatten_fc_input(featmaps[k])
             proj_feat = self.projectors[k](v)
             outputs.append(proj_feat)
         embeddings = torch.cat(outputs, dim=1)

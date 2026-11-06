@@ -1,3 +1,4 @@
+import math
 import os
 
 
@@ -74,6 +75,11 @@ class ConfigModel:
         self.mps_head = 'dino_block' if 'dino_v3' in self.bb else 'resnet_layer4'
         self.mps_dino_blocks = 2          # 'dino_block' only: how many consecutive trunk blocks the head continues; off: 1
         assert self.mps_dino_blocks >= 1, 'a dino_block MPM head needs at least one block'
+        # On: the MPM head's first block is the stage-1 dino_block head's block object (trained by the detection and re-ID
+        # losses; cls / register tokens, RoPE and later blocks stay per head). Default: on iff both heads are dino_block.
+        self.mps_share_s1_block = self.multi_part_matching and self.roi_head_stage1 == 'dino_block' and self.mps_head == 'dino_block'  # off: False
+        assert not self.mps_share_s1_block or (self.multi_part_matching and self.roi_head_stage1 == 'dino_block' and
+                                               self.mps_head == 'dino_block'), 'mps_share_s1_block needs dino_block stage-1 and MPM heads'
         self.mps_parts_per_granularity = [1, 2, 3]   # stripes per granularity on the one shared head; [1, 1, 1] = three global stripes, no split
         self.mps_num_parts = sum(self.mps_parts_per_granularity)
         self.mps_norm_len = [384, 192, 96][0] // self.mps_num_parts  # off: index 1
@@ -84,10 +90,43 @@ class ConfigModel:
 
         # SeqNet second stage (glcnet.py SeqRoIHeads): re-pool the RoI maps on the stage-1 refined boxes, run the stage-2
         # RoI head (reid_head) and regress the boxes again (BBoxRegressor). Test scores are stage-1.
-        self.nae_dims = [256, 128]     # NAE widths of the stage-2 head's feat_res3 / feat_res4
+        # On: the re-ID embedding drops the NAE segment of the stage-2 head's feat_res3 (its max-pooled RoI input); reid_head
+        # still runs and the second box regression still reads feat_res4.
+        self.reid_emb_drop_res3 = True  # off: False
+        nae_widths = [256, 128]     # NAE widths of the stage-2 head's feat_res3 / feat_res4
+        nae_keep = [not (self.reid_emb_drop_res3 and name == 'feat_res3') for name in self.roi_head_feats[2]]
+        self.nae_feat_names = [x for x, keep in zip(self.roi_head_feats[2], nae_keep) if keep]
+        self.nae_in_channels = [x for x, keep in zip(self.roi_head_channels[2], nae_keep) if keep]
+        self.nae_dims = [x for x, keep in zip(nae_widths, nae_keep) if keep]
+        # (in channels, width) per dropped segment: NAE builds its projector first and discards it, so the kept projectors
+        # draw the same initial values as with the switch off (feat_res3 is the first segment).
+        self.nae_discarded = [(c, w) for c, w, keep in zip(self.roi_head_channels[2], nae_widths, nae_keep) if not keep]
         # Training only: the stage-2 heads (MPM, reid_head, BBoxRegressor, NAE) see only the positive boxes of the stage-2
         # sample; loss_box_reg still divides by the full sample size. Test path unchanged.
         self.s2_pos_only = True
+        # Companion segments appended to every embedding, [e ; sqrt(gamma_s) z_s per segment] (glcnet.py SeqRoIHeads): z_s is the
+        # L2-normalised polynomial-kernel map of the frame's other people ('all') or of the near ones ('near').
+        self.companion_segments = ['all', 'near']  # off: []
+        self.companion_degree = 3           # phi with <phi(a), phi(b)> == (a . b) ** companion_degree
+        self.companion_rank = 24            # rank of the projection R (LUT PCA, refreshed at every epoch end)
+        self.companion_gamma_bias = 1.75    # learnt gamma = softplus(logit - bias)
+        self.companion_near_dx_over_h = 1.5
+        self.companion_near_log_h_ratio = 0.2
+        assert len(set(self.companion_segments)) == len(self.companion_segments) and \
+            set(self.companion_segments) <= {'all', 'near'}, f'bad companion_segments {self.companion_segments}'
+        assert self.companion_degree >= 1, 'bad companion_degree'
+        assert self.companion_rank <= base.lut_size, 'companion_rank exceeds the LUT size'
+        self.companion_enabled = len(self.companion_segments) > 0
+        self.companion_segment_len = math.comb(self.companion_rank + self.companion_degree - 1, self.companion_degree)
+        self.companion_embedding_len = len(self.companion_segments) * self.companion_segment_len
+        # torchvision's pooler samples with roi_align(aligned=False), a half-cell (8 px) offset; 'all' pools every RoI with
+        # aligned=True (both RoI heads, MPM, GT and query boxes).
+        self.roi_align_aligned_scope = 'all'  # off: 'none'
+        assert self.roi_align_aligned_scope in ('none', 'all'), f'bad roi_align_aligned_scope {self.roi_align_aligned_scope}'
+        # Stage-2 RoI head (reid_head = DinoRes4Head) conv kernel, stride 2 either way: 3 = 3x3; 1 = per-token linear on the
+        # stride-2 token grid. A res4_conv stage 1 is a DinoRes4Head too, so 1 needs (and the default follows) dino_block.
+        self.s2_head_conv_k = 1 if self.roi_head_stage1 == 'dino_block' else 3  # off: 3
+        assert self.s2_head_conv_k == 3 or self.roi_head_stage1 == 'dino_block', 's2_head_conv_k != 3 needs roi_head_stage1 dino_block'
 
         # RPN settings
         self.rpn_nms_thresh = 0.7
@@ -98,7 +137,7 @@ class ConfigModel:
         self.rpn_pre_nms_topn_train = 12000
         self.rpn_pre_nms_topn_test = 6000
         self.rpn_post_nms_topn_train = 2000
-        self.rpn_post_nms_topn_test = 300
+        self.rpn_post_nms_topn_test = 100  # off: 300
 
         # ROI Head settings
         self.roi_head_bn_neck = True
@@ -114,6 +153,7 @@ class ConfigModel:
         # Minimum box edge length (px) to keep after post-box decoding (remove_small_boxes).
         self.roi_head_post_box_min_size = 0.1
         self.roi_head_detections_per_image_test = 300
-        # RoI-align pooling geometry (consumed by box_roi_pool in glcnet.py).
+        # RoI-align pooling geometry (consumed by box_roi_pool and aligned_roi_pool in glcnet.py).
         self.roi_pool_output_size = 14
         self.roi_pool_sampling_ratio = 2
+        self.roi_pool_spatial_scale = 1 / 16  # feat_res3 is stride 16 for every backbone; read only by the aligned pooling

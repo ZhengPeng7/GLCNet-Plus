@@ -1,7 +1,7 @@
 #!/bin/bash
 # Usage: ./scripts/train.sh [gpu_ids] [method] [--cbgm]
 #   Single-GPU: ./scripts/train.sh 0 exp1
-#   Multi-GPU:  ./scripts/train.sh 0,1,2,3 exp1
+#   Multi-GPU:  ./scripts/train.sh 0,1,2,3 exp1   (set oim_xbm_multi_pos = False in configs/loss.py first: xbm is single-GPU)
 #   --cbgm: use CBGM in the in-training epoch evals.
 # Task is read from configs/task.py. Output: ckpts/${method}_${task}/
 start_time=$(date +%s)

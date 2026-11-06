@@ -70,8 +70,14 @@ class DinoRes4Head(nn.Module):
         in_channels = self.out_channels[0]
         out_channels = self.out_channels[1]
         # Every DINOv3 entry has equal res3/res4 channels, so one conv suffices.
+        k = config.s2_head_conv_k
+        if k != 3:
+            # Drawn on a forked RNG; the 3x3 conv below still draws and is dropped, so later modules start as with k = 3.
+            with torch.random.fork_rng(devices=[]):
+                conv = nn.Conv2d(in_channels, out_channels, kernel_size=k, stride=2, padding=k // 2, bias=False)
+        conv3 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False)
         self.res4_conv = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
+            conv3 if k == 3 else conv,
             build_norm_layer(out_channels, eps=1e-3),
             nn.ReLU(inplace=True),
         )

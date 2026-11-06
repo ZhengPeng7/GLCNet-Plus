@@ -1,6 +1,8 @@
 import torch
 from PIL import Image
 
+from configs import config
+
 
 class BaseDataset:
     """
@@ -32,6 +34,8 @@ class BaseDataset:
         boxes = torch.as_tensor(anno["boxes"], dtype=torch.float32)
         labels = torch.as_tensor(anno["pids"], dtype=torch.int64)
         target = {"img_name": anno["img_name"], "boxes": boxes, "labels": labels}
+        if config.oim_xbm_multi_pos and self.split == "train":
+            target["frame_id"] = torch.as_tensor(index, dtype=torch.int64)  # one id per training image (= frame)
         if self.transforms is not None:
             img, target = self.transforms(img, target)
         return img, target
