@@ -167,7 +167,8 @@ def load_weights(model, model_name):
 
 def build_backbone(bb_name, pretrained=True):
     """
-    Build backbone and head for GLCNet; config.freeze_bb freezes the whole backbone (heads stay trainable unless they share backbone modules, as PVTRes4Head does).
+    Build backbone and head for GLCNet; config.freeze_bb freezes the whole backbone (heads stay trainable unless they share backbone modules, as PVTRes4Head does),
+    after which config.trunk_lora_last_n_blocks > 0 adds trainable LoRA updates to the last blocks of the frozen DINOv3 trunk.
 
     Returns:
         tuple: (backbone, box_head) where:
@@ -178,6 +179,9 @@ def build_backbone(bb_name, pretrained=True):
     if config.freeze_bb:
         for param in backbone.parameters():
             param.requires_grad = False
+    if config.trunk_lora_last_n_blocks:
+        from models.backbones.dino_v3 import add_trunk_lora
+        add_trunk_lora(backbone.bb.model.blocks, config.trunk_lora_last_n_blocks, config.trunk_lora_rank, config.seed)
     return backbone, box_head
 
 

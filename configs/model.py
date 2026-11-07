@@ -14,6 +14,11 @@ class ConfigModel:
         # Whole-backbone freeze: DINOv3 is always frozen; set the right-hand side to True to freeze any backbone.
         # ResNet-50 keeps conv1 / bn1 frozen regardless (models/backbones/resnet.py), as in the ICASSP code.
         self.freeze_bb = 'dino_v3' in self.bb or False
+        # Trunk LoRA on the frozen DINOv3 trunk: trainable rank-r updates on qkv / proj / fc1 / fc2 of its last N built
+        # blocks (counted back from the cut block); the pretrained weights stay frozen. Index 0 = off.
+        self.trunk_lora_last_n_blocks = [0, 4, 8, 17][0]
+        self.trunk_lora_rank = 16
+        assert self.trunk_lora_last_n_blocks == 0 or ('dino_v3' in self.bb and self.freeze_bb), 'trunk_lora_last_n_blocks: frozen DINOv3 trunk only'
         # DINOv3 exposes a single feature stage: the block whose output is feat_res3 (stride 16).
         self.dino_v3_out_indices = {'dino_v3_b': (7,), 'dino_v3_l': (16,)}.get(self.bb)  # off: 'dino_v3_l': (17,)
 
