@@ -16,8 +16,6 @@ path_user=zhengpeng
 p2p=/mnt/shared-storage-gpfs2/single-cell/${path_user}
 source ${p2p}/scripts/append_me_to_bashrc.sh
 conda activate cv
-# Job pods have no torch hub cache and no internet: torchvision's ResNet-50 (resnet50 backbone, resnet_layer4 MPM head of non-DINOv3 backbones) is read from gpfs.
-export TORCH_HOME=${p2p}/weights/cv/torch_home
 
 # idle only: a re-created attempt (platform restart after a preemption) starts clean (prepare exit 4: its finished runs
 # are kept, train_test.sh skips them); on exit 3 (a previous attempt failed on its own) or any other prepare

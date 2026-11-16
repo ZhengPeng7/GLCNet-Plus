@@ -5,39 +5,28 @@ import os
 class ConfigModel:
     def __init__(self, base) -> None:
         # Backbone settings
-        self.bb = [
-            'resnet50',                                                 # ResNet
-            'swin_v1_l', 'swin_v1_b',                                   # Swin Transformer
-            'dino_v3_b', 'dino_v3_l',                                   # DINOv3
-            'pvt_v2_b2',                                                # PVT v2
-        ][4]
-        # Whole-backbone freeze: DINOv3 is always frozen; set the right-hand side to True to freeze any backbone.
-        # ResNet-50 keeps conv1 / bn1 frozen regardless (models/backbones/resnet.py), as in the ICASSP code.
-        self.freeze_bb = 'dino_v3' in self.bb or False
+        self.bb = ['dino_v3_b', 'dino_v3_l'][1]
+        # The DINOv3 trunk is frozen as a whole (build_backbone); trunk LoRA below is its only trainable part.
+        self.freeze_bb = True
         # Trunk LoRA on the frozen DINOv3 trunk: trainable rank-r updates on qkv / proj / fc1 / fc2 of its last N built
         # blocks (counted back from the cut block); the pretrained weights stay frozen. Index 0 = off.
         self.trunk_lora_last_n_blocks = [0, 4, 8, 17][0]
         self.trunk_lora_rank = 16
-        assert self.trunk_lora_last_n_blocks == 0 or ('dino_v3' in self.bb and self.freeze_bb), 'trunk_lora_last_n_blocks: frozen DINOv3 trunk only'
+        assert self.trunk_lora_last_n_blocks == 0 or self.freeze_bb, 'trunk_lora_last_n_blocks: frozen trunk only'
         # DINOv3 exposes a single feature stage: the block whose output is feat_res3 (stride 16).
         self.dino_v3_out_indices = {'dino_v3_b': (7,), 'dino_v3_l': (16,)}.get(self.bb)  # off: 'dino_v3_l': (17,)
 
         # Backbone output channels: [res3_channels, res4_channels]
-        # For Swin: res3=stage2 (4*C), res4=stage3 (8*C) to match ResNet stride 16/32
         # For DINOv3: all stages have same channels (ViT architecture)
         self.bb_out_channels_collection = {
-            'resnet50': [1024, 2048],
-            'pvt_v2_b2': [320, 512],
-            'swin_v1_l': [768, 1536], 'swin_v1_b': [512, 1024],
             'dino_v3_l': [1024, 1024],
             'dino_v3_b': [768, 768],
         }
         self.bb_out_channels = self.bb_out_channels_collection[self.bb]
         # Stage-1 RoI head on the RoI-pooled feat_res3 (DINOv3 only): 'res4_conv' = DinoRes4Head; 'dino_block' = one pretrained,
         # trainable DINOv3 block after dino_v3_out_indices ('input' prefix). The stage-2 RoI head is always res4_conv.
-        self.roi_head_stage1 = 'dino_block' if 'dino_v3' in self.bb else 'res4_conv'
+        self.roi_head_stage1 = 'dino_block'
         assert self.roi_head_stage1 in ('res4_conv', 'dino_block'), f'unknown roi_head_stage1 {self.roi_head_stage1}'
-        assert 'dino_v3' in self.bb or self.roi_head_stage1 == 'res4_conv', 'roi_head_stage1 dino_block: DINOv3 only'
         # Per stage: names / channels of the pooled features the head returns (both RoI heads return feat_res3 and feat_res4).
         self.roi_head_feats = {stage: ['feat_res3', 'feat_res4'] for stage in (1, 2)}
         self.roi_head_channels = {stage: self.bb_out_channels[:len(names)] for stage, names in self.roi_head_feats.items()}
@@ -50,34 +39,23 @@ class ConfigModel:
         # Backbone weights
         self.weights_root_dir = os.path.join(base.sys_home_dir, 'weights/cv')
         model_name_to_weights_file = {
-            'pvt_v2_b2': 'pvt_v2_b2.pth',
-            'swin_v1_l': 'swin_large_patch4_window12_384_22kto1k.pth', 'swin_v1_b': 'swin_base_patch4_window12_384_22kto1k.pth',
             'dino_v3_l': 'vit_large_patch16_dinov3.lvd1689m.pth', 'dino_v3_b': 'vit_base_patch16_dinov3.lvd1689m.pth',
         }
         self.weights = {}
         for model_name, weights_file in model_name_to_weights_file.items():
-            if 'dino_v3' in model_name:
-                model_name_dir = 'DINOv3-timm'
-            elif 'swin_v1' in model_name:
-                model_name_dir = 'swin'
-            elif 'pvt_v2' in model_name:
-                model_name_dir = 'pvt'
-            else:
-                model_name_dir = ''
-            self.weights[model_name] = os.path.join(self.weights_root_dir, model_name_dir, weights_file)
+            self.weights[model_name] = os.path.join(self.weights_root_dir, 'DINOv3-timm', weights_file)
 
         # Memory optimization settings
         # NOTE: checkpointed segments re-run their forward during backward, so BatchNorm running
         # stats are EMA-updated twice per step while this is ON (effective momentum ~2x).
         self.gradient_checkpointing = False  # Save ~30-40% memory, slightly slower
-        self.SDPA_enabled = True  # Use PyTorch scaled dot product attention
 
         # Multi-part matching settings (MultiPartSpliter, models/modules/parts.py): a part head runs on the RoI
         # feature map, then each granularity is max-pooled into horizontal stripes -> one embedding per stripe.
         self.multi_part_matching = True
         # One part head shared by all granularities: the pretrained, trainable DINOv3 block(s) right after dino_v3_out_indices
-        # (input-layer cls / register prefix) on a DINOv3 backbone, else one ImageNet ResNet-50 layer4 (MGN-style, 2048-d).
-        self.mps_head = 'dino_block' if 'dino_v3' in self.bb else 'resnet_layer4'
+        # (input-layer cls / register prefix) on a DINOv3 backbone.
+        self.mps_head = 'dino_block'
         self.mps_dino_blocks = 2          # 'dino_block' only: how many consecutive trunk blocks the head continues; off: 1
         assert self.mps_dino_blocks >= 1, 'a dino_block MPM head needs at least one block'
         # On: the MPM head's first block is the stage-1 dino_block head's block object (trained by the detection and re-ID
@@ -88,7 +66,7 @@ class ConfigModel:
         self.mps_parts_per_granularity = [1, 2, 3]   # stripes per granularity on the one shared head; [1, 1, 1] = three global stripes, no split
         self.mps_num_parts = sum(self.mps_parts_per_granularity)
         self.mps_norm_len = [384, 192, 96][0] // self.mps_num_parts  # off: index 1
-        self.mps_channels = 2048 if self.mps_head == 'resnet_layer4' else self.bb_out_channels[0]
+        self.mps_channels = self.bb_out_channels[0]
         # Part feature names in embedding order; a granularity with a single stripe keeps the bare name.
         self.mps_feat_names = [name for i, n in enumerate(self.mps_parts_per_granularity, 1) for name in
                                ([f'feat_granularity_{i}'] if n == 1 else [f'feat_granularity_{i}_horizon_{j}' for j in range(1, n + 1)])]
@@ -124,6 +102,16 @@ class ConfigModel:
         self.companion_enabled = len(self.companion_segments) > 0
         self.companion_segment_len = math.comb(self.companion_rank + self.companion_degree - 1, self.companion_degree)
         self.companion_embedding_len = len(self.companion_segments) * self.companion_segment_len
+        # Scene context (frame-level external context): no method is implemented; a new scene context method plugs in here.
+        self.scene_context = 'none'
+        assert self.scene_context == 'none', f"scene_context = {self.scene_context!r}: no scene context method is implemented, only 'none'"
+        # Test-time similarity only (eval_func.py PRW / protocol searches, in-training evals too; training losses unchanged):
+        # s = s_self + sum_k s_k * sigmoid(kappa * (s_self - margin)) over [self | companion segments]; off = plain dot.
+        self.ctx_confirm_only_gating_test = True  # off: False
+        self.ctx_confirm_only_kappa = 10.0
+        self.ctx_confirm_only_margin = 0.3
+        self.ctx_confirm_only_seg_lens = [sum(self.nae_dims) + int(self.multi_part_matching) * self.mps_num_parts * self.mps_norm_len] + \
+            [self.companion_segment_len] * len(self.companion_segments)
         # torchvision's pooler samples with roi_align(aligned=False), a half-cell (8 px) offset; 'all' pools every RoI with
         # aligned=True (both RoI heads, MPM, GT and query boxes).
         self.roi_align_aligned_scope = 'all'  # off: 'none'
@@ -161,4 +149,18 @@ class ConfigModel:
         # RoI-align pooling geometry (consumed by box_roi_pool and aligned_roi_pool in glcnet.py).
         self.roi_pool_output_size = 14
         self.roi_pool_sampling_ratio = 2
-        self.roi_pool_spatial_scale = 1 / 16  # feat_res3 is stride 16 for every backbone; read only by the aligned pooling
+        self.roi_pool_spatial_scale = 1 / 16  # feat_res3 is stride 16 for every backbone; read by the aligned pooling and the nearest-token MPM input
+        # MPM input: 'bilinear' = the stage-2 RoI grid shared with reid_head; 'nearest_token' = per cell the raw trunk token under
+        # the cell centre (roi_align aligned=True convention); reid_head and the second box regression keep the bilinear grid.
+        self.mps_roi_sampling = 'nearest_token'  # off: 'bilinear'
+        assert self.mps_roi_sampling in ('bilinear', 'nearest_token'), f'bad mps_roi_sampling {self.mps_roi_sampling}'
+        assert self.mps_roi_sampling == 'bilinear' or self.multi_part_matching, 'mps_roi_sampling acts on the MPM head (multi_part_matching)'
+
+        # The erase (training only) acts on this share of the stage-2 labelled boxes, drawn by its own generator.
+        self.occl_box_frac = 0.5
+        # Erase: a random token rectangle of the box's RoI grid takes the mean of its other tokens, in place before every stage-2
+        # head; the box keeps its identity target and its LUT write.
+        self.occl_feat_erase = True  # off: False
+        self.occl_erase_area = (0.1, 0.4)   # rectangle area as a share of the RoI grid
+        self.occl_erase_max_aspect = 3.0    # rectangle h / w is log-uniform in [1 / max, max]
+        assert not self.occl_feat_erase or self.s2_pos_only, 'occl_feat_erase: s2_pos_only boxes'

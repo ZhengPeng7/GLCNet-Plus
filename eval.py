@@ -1,6 +1,7 @@
 import os
 import argparse
 import datetime
+import hashlib
 import re
 import time
 
@@ -69,6 +70,8 @@ def evaluate_performance(
             "use_gt": bool(use_gt),
             "ckpt": os.path.abspath(ckpt_path) if ckpt_path else None,
             "config_digest": config.digest,
+            # Cached per gallery image in dataset order; MVN's gallery set follows eval_gallery_sizes, which the digest skips.
+            "gallery_imgs": hashlib.sha1("\n".join(gallery_loader.dataset.imgs).encode()).hexdigest()[:12],
         }
     if use_cache:
         eval_cache = torch.load(cache_path, weights_only=False)
@@ -179,22 +182,26 @@ def evaluate_performance(
         metrics["det_recall"], metrics["det_ap"] = eval_detection(
             gallery_loader.dataset, gallery_dets, det_thresh=0.01
         )
-        if gallery_loader.dataset.name == "CUHK-SYSU":
-            metrics["gallery_size"] = 100
-            ret = eval_search_cuhk(
+        if gallery_loader.dataset.name in ("CUHK-SYSU", "MVN"):
+            eval_search = eval_search_cuhk if gallery_loader.dataset.name == "CUHK-SYSU" else eval_search_mvn
+            metrics["gallery_size"] = config.eval_gallery_size
+            ret = eval_search(
                 gallery_loader.dataset, query_loader.dataset, gallery_dets, gallery_feats, query_box_feats, query_dets, query_feats,
-                cbgm=use_cbgm, gallery_size=100, vis_dump_path=vis_dump_path,
+                cbgm=use_cbgm, gallery_size=config.eval_gallery_size, vis_dump_path=vis_dump_path,
             )
+            # Same detections and embeddings; the best epoch is still chosen on the first size. Kept before the shared
+            # mAP / top1 assignment below so that a failure here leaves them at 0 (see Returns).
+            for gs in config.eval_gallery_sizes[1:]:
+                ret_gs = eval_search(
+                    gallery_loader.dataset, query_loader.dataset, gallery_dets, gallery_feats, query_box_feats, query_dets, query_feats,
+                    cbgm=use_cbgm, gallery_size=gs,
+                )
+                metrics[f"mAP_gs{gs}"] = float(ret_gs["mAP"])
+                metrics[f"top1_gs{gs}"] = float(ret_gs["accs"][0])
         elif gallery_loader.dataset.name == "PRW":
             ret = eval_search_prw(
                 gallery_loader.dataset, query_loader.dataset, gallery_dets, gallery_feats, query_box_feats, query_dets, query_feats,
                 cbgm=use_cbgm, vis_dump_path=vis_dump_path,
-            )
-        elif gallery_loader.dataset.name == "MVN":
-            metrics["gallery_size"] = config.mvn_gallery_size
-            ret = eval_search_mvn(
-                gallery_loader.dataset, query_loader.dataset, gallery_dets, gallery_feats, query_box_feats, query_dets, query_feats,
-                cbgm=use_cbgm, gallery_size=config.mvn_gallery_size, vis_dump_path=vis_dump_path,
             )
         accs = ret["accs"]
         metrics["mAP"] = float(ret["mAP"])

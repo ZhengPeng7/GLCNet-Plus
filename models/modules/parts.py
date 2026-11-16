@@ -1,18 +1,9 @@
 from collections import OrderedDict
 import torch
 import torch.nn as nn
-from torchvision.models import resnet, ResNet50_Weights
 
 from configs import config
 from models.backbones.dino_v3 import create_dino_v3_trunk
-
-
-def build_resnet50_layer4(pretrained=True):
-    layer4 = resnet.resnet50(weights=None).layer4
-    if pretrained:
-        full_state = ResNet50_Weights.DEFAULT.get_state_dict(progress=True)
-        layer4.load_state_dict({k[len('layer4.'):]: v for k, v in full_state.items() if k.startswith('layer4.')})
-    return layer4
 
 
 class DinoBlockHead(nn.Module):
@@ -21,7 +12,6 @@ class DinoBlockHead(nn.Module):
 
     def __init__(self, num_blocks):
         super(DinoBlockHead, self).__init__()
-        assert 'dino_v3' in config.bb, f'dino_block heads need a DINOv3 backbone, got {config.bb}'
         trunk = create_dino_v3_trunk(config.bb, config.weights[config.bb])
         first = config.dino_v3_out_indices[0] + 1
         self.blocks = nn.ModuleList(trunk.blocks[first:first + num_blocks])
@@ -43,10 +33,6 @@ class DinoBlockHead(nn.Module):
 
 
 def build_part_head():
-    if config.mps_head == 'resnet_layer4':
-        # (in_channels, out_channels) of resnet50 layer4 are (1024, 2048); it halves the spatial size.
-        adapter = nn.Conv2d(config.bb_out_channels[0], 1024, 1, 1, 0) if config.bb_out_channels[0] != 1024 else nn.Identity()
-        return nn.Sequential(adapter, build_resnet50_layer4())
     assert config.mps_head == 'dino_block', f'unknown mps_head {config.mps_head}'
     return DinoBlockHead(config.mps_dino_blocks)
 

@@ -128,6 +128,15 @@ def _init_query_worker(shared):
     _QUERY_SHARED.update(shared)
 
 
+def _ctx_confirm_only_sim(feat_g, feat_p):
+    # Per-segment dot products on the stored (CWS-scaled) embeddings; context segments count only where the self segment matches.
+    assert feat_g.shape[1] == sum(config.ctx_confirm_only_seg_lens), (feat_g.shape, config.ctx_confirm_only_seg_lens)
+    bounds = np.cumsum(config.ctx_confirm_only_seg_lens)[:-1]
+    sims = [g.dot(p) for g, p in zip(np.split(feat_g, bounds, axis=1), np.split(feat_p, bounds))]
+    gate = 1.0 / (1.0 + np.exp(-config.ctx_confirm_only_kappa * (sims[0] - config.ctx_confirm_only_margin)))
+    return sims[0] + gate * np.sum(sims[1:], axis=0)
+
+
 def _process_single_query_protocol(args):
     """Process a single query for protocol-based datasets (CUHK-SYSU, MVN)."""
     (i, protoc_query, protoc_gallery, feat_q, query_dets_i, query_feats_i,
@@ -175,7 +184,7 @@ def _process_single_query_protocol(args):
 
         assert feat_g.size == np.prod(feat_g.shape[:2])
         feat_g = feat_g.reshape(feat_g.shape[:2])  # already float64 (converted once at name_to_det_feat build)
-        sim = feat_g.dot(feat_q).ravel()
+        sim = _ctx_confirm_only_sim(feat_g, feat_q) if config.ctx_confirm_only_gating_test else feat_g.dot(feat_q).ravel()
 
         if gallery_imname in name2sim:
             continue
@@ -196,7 +205,7 @@ def _process_single_query_protocol(args):
             det, feat_g = name_to_det_feat[gallery_imname]
             assert feat_g.size == np.prod(feat_g.shape[:2])
             feat_g = feat_g.reshape(feat_g.shape[:2])  # already float64 (converted once at name_to_det_feat build)
-            sim = feat_g.dot(feat_q).ravel()
+            sim = _ctx_confirm_only_sim(feat_g, feat_q) if config.ctx_confirm_only_gating_test else feat_g.dot(feat_q).ravel()
             label = np.zeros(len(sim), dtype=np.int32)
             y_true.extend(list(label))
             y_score.extend(list(sim))
@@ -294,11 +303,11 @@ def eval_search_cuhk(
     query_box_feats,
     query_dets,
     query_feats,
+    gallery_size,
     k1=10,
     k2=3,
     det_thresh=0.5,
     cbgm=False,
-    gallery_size=100,
     num_workers=CPU_COUNT,
     vis_dump_path=None,
 ):
@@ -390,11 +399,11 @@ def eval_search_mvn(
     query_box_feats,
     query_dets,
     query_feats,
+    gallery_size,
     k1=10,
     k2=3,
     det_thresh=0.5,
     cbgm=False,
-    gallery_size=100,
     num_workers=CPU_COUNT,
     vis_dump_path=None,
 ):
@@ -404,8 +413,7 @@ def eval_search_mvn(
     gallery_feat (list of ndarray): n_det x D features per image
     query_feat (list of ndarray): D dimensional features per query image
     det_thresh (float): filter out gallery detections whose scores below this
-    gallery_size (int): gallery size [-1, 50, 100, 500, 1000, 2000, 4000]
-                        -1 for using full set
+    gallery_size (int): gallery size [2000, 4000, 10000]
     num_workers (int): number of parallel workers
     vis_dump_path (str): where to dump the qualitative per-query ranking; None skips the dump
     """
@@ -417,6 +425,18 @@ def eval_search_mvn(
     fname = "TestG{}".format(gallery_size if not use_full_set else 2000)
     protoc = loadmat(osp.join(gallery_dataset.root, "annotation/test/train_test", fname + ".mat"))
     protoc = protoc[fname].squeeze()
+    if len(config.eval_gallery_sizes) > 1:
+        # Multi-size only (datasets/mvn.py unions the pools): queries come from the first size's TestG, and a protocol
+        # image outside this size's own pool would be ranked only because of the union.
+        assert len(protoc) == len(query_dataset), "TestG{} lists {} queries, the query split {}".format(
+            gallery_size, len(protoc), len(query_dataset))
+        for q, anno in zip(protoc["Query"], query_dataset.annotations):
+            roi = q["idlocate"][0, 0][0].astype(np.int32)  # same truncation as datasets/mvn.py _load_queries
+            assert str(q["imname"][0, 0][0]) == anno["img_name"] and np.array_equal(
+                np.r_[roi[:2], roi[:2] + roi[2:]], anno["boxes"][0]), "TestG{}: query order differs from the query split".format(gallery_size)
+        pool = loadmat(osp.join(gallery_dataset.root, "annotation", "pool_{}.mat".format(gallery_size)))["pool"].squeeze()
+        missing = {str(item[0][0]) for g in protoc["Gallery"] for item in g.squeeze()} - {str(a.squeeze()) for a in pool}
+        assert not missing, "TestG{}: {} protocol gallery images not in pool_{}.mat".format(gallery_size, len(missing), gallery_size)
 
     # mapping from gallery image to (det, feat)
     annos = gallery_dataset.annotations
@@ -524,7 +544,7 @@ def _process_single_query_prw(args):
         det, feat_g = name_to_det_feat[gallery_imname]
         assert feat_g.size == np.prod(feat_g.shape[:2])
         feat_g = feat_g.reshape(feat_g.shape[:2])  # already float64 (converted once at name_to_det_feat build)
-        sim = feat_g.dot(feat_p).ravel()
+        sim = _ctx_confirm_only_sim(feat_g, feat_p) if config.ctx_confirm_only_gating_test else feat_g.dot(feat_p).ravel()
 
         if gallery_imname in name2sim:
             continue

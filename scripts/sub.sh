@@ -1,7 +1,8 @@
 #!/bin/bash
 # Submit the current cell as one GLCNet train+test job to the H cluster via rjob (run on the dev machine, inside the cell dir).
 # Usage: [RJOB_MODE=normal|idle] bash scripts/sub.sh [GPU_num] [N_RUNS] [--cbgm]      e.g. bash scripts/sub.sh 1 1
-#   GPU_num > 1 needs oim_xbm_multi_pos = False in configs/loss.py (xbm is single-GPU).
+#   GPU_num > 1 needs oim_xbm_multi_pos = False and xbm_scene_cluster_profile_kd_weight = 0.0 in configs/loss.py
+#   (xbm and the profile KD on its queue are single-GPU).
 #   --cbgm: after training, also evaluate epoch_best.pth with CBGM (see sub_inner.sh; needs save_best_ckpt = True).
 #   RJOB_MODE=normal (default): group quota (ailab_ai4sgi_pool), priority 9, --backoff_limit 5.
 #   RJOB_MODE=idle: cluster idle GPUs (the rjob client drops the quota-group and private-machine labels), preemptible;

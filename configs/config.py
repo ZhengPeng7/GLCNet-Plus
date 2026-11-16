@@ -40,9 +40,10 @@ class Config:
 
     # Excluded: machine-identity keys (absolute paths differing per platform), output-only switches (what a run
     # writes, never what it computes) and the CPU budget, so one semantic configuration yields one digest on every machine.
+    # Also dataset_settings (read through the flat keys and task) and the evaluation gallery sizes (which readings a run reports).
     _DIGEST_EXCLUDE = {'sys_home_dir', 'data_root_dir', 'data_root', 'weights_root_dir', 'weights', 'output_dir',
                        'tf_board', 'save_best_ckpt', 'results_log_enabled', 'vis_dump_enabled', 'vis_dump_top_k', 'disp_period',
-                       'cpu_cores'}
+                       'cpu_cores', 'dataset_settings', 'eval_gallery_sizes', 'eval_gallery_size'}
 
     def _digest(self):
         return hashlib.sha1(

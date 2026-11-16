@@ -12,7 +12,7 @@ class MVN(BaseDataset):
     def __init__(self, root, transforms, split):
         self.name = "MVN"
         self.img_prefix = osp.join(root, "Image")
-        self.gallery_size = config.mvn_gallery_size
+        self.gallery_size = config.eval_gallery_size
         self.test_mat = 'TestG{}'.format(self.gallery_size)
         self.test_mat_path = osp.join(root, "annotation/test/train_test/{}.mat".format(self.test_mat))
         self._protoc = None
@@ -54,10 +54,11 @@ class MVN(BaseDataset):
         """
         assert self.split in ("train", "gallery")
         if self.split == "gallery":
-            gallery_imgs = loadmat(osp.join(self.root, "annotation", "pool_{}.mat".format(self.gallery_size)))
-            gallery_imgs = gallery_imgs["pool"].squeeze()
-            gallery_imgs = [str(a.squeeze()) for a in gallery_imgs]
-            return gallery_imgs
+            # One feature pass serves every evaluated size: the pools are not nested, so take their union, first size's
+            # pool first; dedup also keeps the in-place xywh->xyxy conversion below from running twice on an image.
+            return list(dict.fromkeys(
+                str(a.squeeze()) for n in config.eval_gallery_sizes
+                for a in loadmat(osp.join(self.root, "annotation", "pool_{}.mat".format(n)))["pool"].squeeze()))
         # training images
         train_imgs = self._load_train_mat()
         training_imgs = []

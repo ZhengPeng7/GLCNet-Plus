@@ -8,46 +8,6 @@ from configs import config
 from models.modules.layers import build_norm_layer
 
 
-class SwinBackboneFull(nn.Module):
-    """Full Swin backbone that provides feat_res3 (the deepest stage is fabricated by the Res4Head)."""
-    def __init__(self, swin_model, out_channels):
-        super().__init__()
-        self.bb = swin_model
-        self.out_channels = out_channels[0]
-        self._out_channels_all = out_channels
-
-    def forward(self, x):
-        feats = self.bb(x)
-        # Built with out_indices=(2,): stage 2 (stride 16, matching ResNet layer3 resolution) is
-        # the only computed output; feat_res4 is fabricated from RoI-pooled feat_res3 by the
-        # Res4Head (see SwinRes4Head).
-        assert len(feats) == 1, f'backbone must expose exactly one feature stage, got {len(feats)}'
-        return OrderedDict([["feat_res3", feats[0]]])
-
-
-class SwinRes4Head(nn.Module):
-    """Swin head that fabricates feat_res4 (res4-level) from RoI-pooled feat_res3, like ResNet's layer4."""
-    def __init__(self, backbone_ref):
-        super().__init__()
-        self.out_channels = backbone_ref._out_channels_all
-        in_channels = self.out_channels[0]
-        out_channels = self.out_channels[1]
-        self.res4_conv = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
-            build_norm_layer(out_channels, eps=1e-3),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False),
-            build_norm_layer(out_channels, eps=1e-3),
-            nn.ReLU(inplace=True),
-        )
-
-    def forward(self, x):
-        # x: (num_proposals, res3_channels, 14, 14) - RoI-pooled features
-        x_pooled = F.adaptive_max_pool2d(x, 1)
-        feat_res4_pooled = F.adaptive_max_pool2d(self.res4_conv(x), 1)
-        return OrderedDict([["feat_res3", x_pooled], ["feat_res4", feat_res4_pooled]])
-
-
 class DinoBackbone(nn.Module):
     """Wrapper for DINOv3 backbone to match GLCNet's one-feature RPN interface."""
     def __init__(self, dino_model, out_channels):
@@ -63,7 +23,7 @@ class DinoBackbone(nn.Module):
 
 
 class DinoRes4Head(nn.Module):
-    """DINOv3 head that fabricates feat_res4 from RoI-pooled feat_res3, like ResNet's layer4."""
+    """DINOv3 head that fabricates feat_res4 from RoI-pooled feat_res3 with one stride-2 conv + BN + ReLU."""
     def __init__(self, backbone_ref):
         super().__init__()
         self.out_channels = backbone_ref._out_channels_all
@@ -128,11 +88,7 @@ def _filter_matching(source, model_dict):
 
 def load_weights(model, model_name):
     """Load pretrained weights for a model."""
-    weights_path = config.weights.get(model_name)
-    if not weights_path:
-        print(f'No weights path configured for {model_name}')
-        return model
-
+    weights_path = config.weights[model_name]
     if not os.path.isfile(weights_path):
         # Same contract as the match-fraction guard below: never proceed silently with a
         # randomly initialized (and possibly frozen) backbone.
@@ -141,15 +97,6 @@ def load_weights(model, model_name):
 
     model_dict = model.state_dict()
     matched, mismatched, unexpected = _filter_matching(save_model, model_dict)
-    if not matched:
-        # Some checkpoints wrap the real state_dict under a single top-level key.
-        keys = list(save_model.keys())
-        sub_item = keys[0] if len(keys) == 1 else None
-        if sub_item and isinstance(save_model[sub_item], dict):
-            matched, mismatched, unexpected = _filter_matching(save_model[sub_item], model_dict)
-            if matched:
-                print(f'Found weights in the "{sub_item}" item of loaded state_dict.')
-
     match_frac = len(matched) / max(len(model_dict), 1)
     if match_frac < _BB_LOAD_MIN_MATCH_FRAC:
         raise RuntimeError(
@@ -167,7 +114,7 @@ def load_weights(model, model_name):
 
 def build_backbone(bb_name, pretrained=True):
     """
-    Build backbone and head for GLCNet; config.freeze_bb freezes the whole backbone (heads stay trainable unless they share backbone modules, as PVTRes4Head does),
+    Build backbone and head for GLCNet; config.freeze_bb freezes the whole backbone,
     after which config.trunk_lora_last_n_blocks > 0 adds trainable LoRA updates to the last blocks of the frozen DINOv3 trunk.
 
     Returns:
@@ -186,53 +133,19 @@ def build_backbone(bb_name, pretrained=True):
 
 
 def _build_backbone_and_head(bb_name, pretrained):
-    if bb_name == 'resnet50':
-        from models.backbones.resnet import build_resnet50
-        return build_resnet50(pretrained=pretrained)
-
-    elif bb_name.startswith('pvt_v2'):
-        from models.backbones.pvt_v2 import build_pvt
-        return build_pvt(bb_name=bb_name, pretrained=pretrained)
-
-    elif bb_name.startswith('swin_v1'):
-        from models.backbones.swin_v1 import swin_v1_t, swin_v1_s, swin_v1_b, swin_v1_l
-        swin_builders = {
-            'swin_v1_t': swin_v1_t,
-            'swin_v1_s': swin_v1_s,
-            'swin_v1_b': swin_v1_b,
-            'swin_v1_l': swin_v1_l,
-        }
-        if bb_name not in swin_builders:
-            raise ValueError(f'Unknown Swin variant: {bb_name}')
-
-        # Only stage 2 is consumed (SwinBackboneFull), so out_indices=(2,) skips the deeper stages.
-        # A frozen backbone must be deterministic, so stochastic depth is off when freeze_bb is set.
-        swin_model = swin_builders[bb_name](out_indices=(2,), drop_path_rate=0.0 if config.freeze_bb else 0.2)
-        if pretrained:
-            swin_model = load_weights(swin_model, bb_name)
-
-        out_channels = config.bb_out_channels_collection[bb_name]
-        backbone = SwinBackboneFull(swin_model, out_channels)
-        box_head = SwinRes4Head(backbone)
-        return backbone, box_head
-
-    elif bb_name.startswith('dino_v3'):
-        from models.backbones.dino_v3 import dino_v3_b, dino_v3_l
-        dino_builders = {
-            'dino_v3_b': dino_v3_b,
-            'dino_v3_l': dino_v3_l,
-        }
-        if bb_name not in dino_builders:
-            raise ValueError(f'Unknown DINOv3 variant: {bb_name}')
-
-        dino_model = dino_builders[bb_name](out_indices=config.dino_v3_out_indices)
-        if pretrained:
-            dino_model = load_weights(dino_model, bb_name)
-
-        out_channels = config.bb_out_channels_collection[bb_name]
-        backbone = DinoBackbone(dino_model, out_channels)
-        box_head = build_roi_head(config.roi_head_stage1, backbone)
-        return backbone, box_head
-
-    else:
+    from models.backbones.dino_v3 import dino_v3_b, dino_v3_l
+    dino_builders = {
+        'dino_v3_b': dino_v3_b,
+        'dino_v3_l': dino_v3_l,
+    }
+    if bb_name not in dino_builders:
         raise ValueError(f'Unknown backbone: {bb_name}')
+
+    dino_model = dino_builders[bb_name](out_indices=config.dino_v3_out_indices)
+    if pretrained:
+        dino_model = load_weights(dino_model, bb_name)
+
+    out_channels = config.bb_out_channels_collection[bb_name]
+    backbone = DinoBackbone(dino_model, out_channels)
+    box_head = build_roi_head(config.roi_head_stage1, backbone)
+    return backbone, box_head

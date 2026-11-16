@@ -13,7 +13,10 @@ if pytorch_version_tuple >= (2, 5, 0):
     os.environ[alloc_conf_key] = 'expandable_segments:True'
 
 from datasets import build_test_loader, build_train_loader
+from datasets.build import build_dataset, collate_fn
 from models.glcnet import GLCNet
+from models.modules.scene_cluster import frame_scene_codes, kmeans
+from utils.transforms import build_transforms
 from utils.utils import mkdir, set_random_seed, MetricLogger, SmoothedValue, append_jsonl
 from configs import config
 from eval import evaluate_performance, build_eval_record
@@ -47,6 +50,11 @@ def train_one_epoch(model, optimizer, data_loader, epoch, output_dir, tb_writer=
     for i, (images, targets) in enumerate(
         metric_logger.log_every(data_loader, config.disp_period, header)
     ):
+        if config.xbm_scene_cluster_profile_kd_weight > 0:
+            # Linear 0 -> 1 over xbm_profile_kd_ramp_epochs, per iteration, from xbm_start_epoch on.
+            done = (epoch - config.xbm_start_epoch) * len(data_loader) + i + 1
+            ramp = min(max(done / (config.xbm_profile_kd_ramp_epochs * len(data_loader)), 0.0), 1.0)
+            accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.xbm_loss.kd_ramp.fill_(ramp)
         with accelerator.accumulate(model):
             with accelerator.autocast():
                 loss_dict = model(images, targets)
@@ -73,6 +81,33 @@ def train_one_epoch(model, optimizer, data_loader, epoch, output_dir, tb_writer=
                 tb_writer.add_scalar('Hyper-Params/lr', optimizer.param_groups[0]['lr'], step)
                 for k, v in loss_dict_float.items():
                     tb_writer.add_scalar(f'Loss/{k}', v, step)
+
+
+@torch.no_grad()
+def prescan_scene_clusters(model, device, output_dir):
+    """Once before training: every training frame (test transform, batch 1, eval mode) through the model's frozen backbone,
+    k-means (seed config.seed) of the frame scene codes into config.scene_cluster_k centroids, copied into the model's buffer;
+    the fit is also saved as <run dir>/scene_clusters.pt (a record, never read back). Draws no global RNG. Returns the training.log line."""
+    t0 = time.time()
+    dataset = build_dataset(config.task, config.data_root, build_transforms(is_train=False), 'train', verbose=False)
+    loader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=False, num_workers=config.num_workers_test,
+                                         collate_fn=collate_fn, generator=torch.Generator())
+    model.eval()
+    codes = []
+    with accelerator.autocast():
+        for images, _ in loader:
+            image_list, _ = model.transform([img.to(device) for img in images])
+            codes.append(frame_scene_codes(model.backbone(image_list.tensors)['feat_res3'], image_list.image_sizes).cpu())
+    model.train()
+    centroids, assign, iters = kmeans(torch.cat(codes), config.scene_cluster_k, config.seed)
+    seconds = round(time.time() - t0, 1)
+    path = os.path.join(output_dir, 'scene_clusters.pt')
+    mkdir(output_dir)
+    torch.save({'centroids': centroids, 'assign': assign, 'img_names': list(dataset.imgs), 'kmeans_iters': iters}, path)
+    model.roi_heads.scene_centroids.copy_(centroids)
+    counts = torch.bincount(assign, minlength=config.scene_cluster_k).tolist()
+    return (f"scene_clusters prescan: {len(assign)} training frames, k={config.scene_cluster_k}, frames_per_cluster={counts}, "
+            f"kmeans_iters={iters}, {seconds} s ({path})")
 
 
 def main(args):
@@ -107,6 +142,10 @@ def main(args):
         weight_decay=config.sgd_weight_decay,
         nesterov=config.sgd_nesterov,
     )
+
+    scene_cluster_line = prescan_scene_clusters(model, device, output_dir) if config.scene_clusters_enabled else None
+    if scene_cluster_line:
+        print(scene_cluster_line)
 
     # accelerate preparation
     # Only train_loader is sharded across processes. gallery/query loaders stay full so the
@@ -154,12 +193,18 @@ def main(args):
     start_time = time.time()
     # Truncates once here at run start; every later writer (train_one_epoch) appends.
     main_logger = MetricLogger(log_file=os.path.join(output_dir, 'training.log'), append=False, main_process=accelerator.is_main_process)
+    if scene_cluster_line:
+        main_logger.log(scene_cluster_line)
     best_score, best_epoch, best_mAP, best_top1 = 0.0, 0, 0.0, 0.0
     for epoch in range(1, epochs+1):
         main_logger.log('Epoch {}:'.format(epoch))
         if config.oim_xbm_multi_pos:
             accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.xbm_loss.active.fill_(float(epoch >= config.xbm_start_epoch))
         train_one_epoch(model, optimizer, train_loader, epoch, output_dir, tb_writer, warmup_scheduler)
+        if config.occl_feat_erase and accelerator.is_main_process:
+            main_logger.log(accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.describe_occlusion())
+        if config.mps_roi_sampling != 'bilinear' and accelerator.is_main_process:
+            main_logger.log(accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.describe_token_sampling())
         # Classic semantics (matches SeqNet): step every epoch, so milestone N means
         # "decay after N epochs" regardless of warmup.
         lr_scheduler.step()
@@ -170,6 +215,8 @@ def main(args):
             roi_heads.refresh_companion_basis()
             if accelerator.is_main_process:
                 main_logger.log(roi_heads.describe_companion())
+        if config.xbm_scene_cluster_profile_kd_weight > 0 and accelerator.is_main_process:
+            main_logger.log(accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.describe_scene_clusters())
 
         if(
             epoch >= epochs or

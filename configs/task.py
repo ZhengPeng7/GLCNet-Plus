@@ -15,6 +15,9 @@ class ConfigTask:
                 'max_epochs': 12,
                 'multistep_milestones': [8],
                 'eval_start_epoch': 8,
+                # Evaluation gallery sizes (TestG<N>.mat; -1 = whole gallery): the first is the main reading (row field
+                # gallery_size, best-epoch choice), the rest add row keys mAP_gs<N> / top1_gs<N>.
+                'gallery_sizes': (100, 500),
             },
             'PRW': {
                 'data_dir': 'prw',
@@ -35,12 +38,13 @@ class ConfigTask:
                 'eval_start_epoch': 20,
                 'min_size': 900,
                 'max_size': 1500,
+                # As on CUHK-SYSU but without -1; the gallery images are the union of each size's pool_<N>.mat.
+                'gallery_sizes': (2000,),
             },
         }
 
         # MovieNet-PS specific settings
         self.mvn_train_appN = [10, 30, 50, 70, 100][0]
-        self.mvn_gallery_size = [2000, 4000, 10000][0]
 
         # Get current task settings
         task_cfg = self.dataset_settings[self.task]
@@ -55,6 +59,11 @@ class ConfigTask:
         self.eval_start_epoch = start if start > 0 else self.max_epochs + start + 1
         self.input_min_size = task_cfg.get('min_size', 900)
         self.input_max_size = task_cfg.get('max_size', 1500)
+        self.eval_gallery_sizes = tuple(task_cfg.get('gallery_sizes', ()))
+        self.eval_gallery_size = self.eval_gallery_sizes[0] if self.eval_gallery_sizes else None
+        assert bool(self.eval_gallery_sizes) == (self.task != 'PRW') and len(set(self.eval_gallery_sizes)) == len(self.eval_gallery_sizes) \
+            and set(self.eval_gallery_sizes) <= {'CUHK-SYSU': {-1, 50, 100, 500, 1000, 2000, 4000}, 'PRW': set(), 'MVN': {2000, 4000, 10000}}[self.task], \
+            f'gallery_sizes {self.eval_gallery_sizes}: one or more distinct sizes with a protocol file (none on PRW)'
         self.output_dir = 'ckpts/tmp'  # Default, overridden by --ckpt_dir
 
         # Tag identifying the evaluation protocol variant, used in result filenames so two
@@ -63,7 +72,7 @@ class ConfigTask:
         self.eval_tag = {
             'CUHK-SYSU': 'cuhk',
             'PRW': 'prw',
-            'MVN': 'mvn-appN_{}-GS_{}'.format(self.mvn_train_appN, self.mvn_gallery_size),
+            'MVN': 'mvn-appN_{}-GS_{}'.format(self.mvn_train_appN, self.eval_gallery_size),
         }[self.task]
 
         # Data paths
