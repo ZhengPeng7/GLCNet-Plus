@@ -15,8 +15,8 @@
 <br />
 
 <!-- TODO(release): add the arXiv and Hugging Face paper badges in front of this row once the paper is public. -->
-<!-- TODO(release): add a Google Drive badge once the folder with the checkpoint bundles is public. -->
 <div align="center" style="display: flex; justify-content: center; flex-wrap: wrap;">
+  <a href='https://drive.google.com/drive/folders/1VzAQBTUzkQRL3RpO54QmNxStiB7Dt1ea'><img src='https://img.shields.io/badge/GDrive-Stuff-green' alt='GLCNet+ files on Google Drive'></a>&ensp;
   <a href='https://huggingface.co/collections/ZhengPeng7/glcnet-plus-6b25c7f2af7c7852ad030c6a'><img src='https://img.shields.io/badge/%F0%9F%A4%97%20HF-Models-blue' alt='GLCNet+ models on Hugging Face'></a>&ensp;
   <a href='https://huggingface.co/spaces/ZhengPeng7/needle-in-the-crowd'><img src='https://img.shields.io/badge/%F0%9F%A4%97%20HF-Space-blue' alt='Online demo on Hugging Face Spaces'></a>&ensp;
   <a href='https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS'><img src='https://img.shields.io/badge/%F0%9F%A4%97%20HF-MovieNet--PS-blue' alt='MovieNet-PS dataset on Hugging Face'></a>&ensp;
@@ -66,7 +66,7 @@ Person search finds a query person in a gallery of whole, uncropped scene images
 ## News :newspaper:
 
 <!-- TODO(release): add one line per release event (paper, checkpoint bundles, general-use weights); set the date of the code release to the day this repo goes public. -->
-* **`Dec 21, 2026`:**  We released the code of GLCNet+.
+* **`Dec 21, 2026`:**  We released the code of GLCNet+, and its checkpoints with evaluation records and training logs on [Google Drive](https://drive.google.com/drive/folders/1Y5TggxpBJWUrmtcyw2pRNx5yp-Xu6jHp).
 * **`Dec 19, 2026`:**  We released the GLCNet+ models on [Hugging Face](https://huggingface.co/collections/ZhengPeng7/glcnet-plus-6b25c7f2af7c7852ad030c6a), and the online demo [Needle in the Crowd](https://huggingface.co/spaces/ZhengPeng7/needle-in-the-crowd).
 
 
@@ -181,8 +181,7 @@ Try it in the browser on the [Hugging Face Space](https://huggingface.co/spaces/
 
 ## Model Zoo
 
-<!-- TODO(release): link the Google Drive folder with the checkpoint bundles (checkpoint, evaluation records and training log of every model below) here, and add a Download column with the checkpoint files to the tables. -->
-All the models on Hugging Face are in [this collection](https://huggingface.co/collections/ZhengPeng7/glcnet-plus-6b25c7f2af7c7852ad030c6a). Results are in %, without any test-time re-ranking (such as [CBGM](https://github.com/serend1p1ty/SeqNet)). The mAP / top-1 of a released model are those of its released weights; numbers taken from the paper are marked as such.
+The checkpoints of the models below, each with its evaluation records and training log, are in one [Google Drive folder](https://drive.google.com/drive/folders/1Y5TggxpBJWUrmtcyw2pRNx5yp-Xu6jHp). All the models on Hugging Face are in [this collection](https://huggingface.co/collections/ZhengPeng7/glcnet-plus-6b25c7f2af7c7852ad030c6a). Results are in %, without any test-time re-ranking (such as [CBGM](https://github.com/serend1p1ty/SeqNet)). The mAP / top-1 of a released model are those of its released weights; numbers taken from the paper are marked as such.
 
 #### Standard and lite models
 
