@@ -12,7 +12,7 @@ class DinoBlockHead(nn.Module):
 
     def __init__(self, num_blocks):
         super(DinoBlockHead, self).__init__()
-        trunk = create_dino_v3_trunk(config.bb, config.weights[config.bb])
+        trunk = create_dino_v3_trunk(config.dino_v3_timm_name, config.weights[config.bb])
         first = config.dino_v3_out_indices[0] + 1
         self.blocks = nn.ModuleList(trunk.blocks[first:first + num_blocks])
         assert len(self.blocks) == num_blocks, (first, num_blocks, len(trunk.blocks))

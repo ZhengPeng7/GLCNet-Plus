@@ -11,6 +11,7 @@ from PIL import Image
 from torchvision.transforms import functional as F
 
 from configs import config
+from eval_func import _ctx_confirm_only_sim
 from models.glcnet import GLCNet
 from utils.utils import load_weights
 
@@ -58,10 +59,13 @@ def main(args):
 
     print("Creating model")
     model = GLCNet()
-    model.to(device)
     model.eval()
 
+    # Loaded and converted on the CPU: the float32 copies of the converted weights never take device memory.
     load_weights(args.ckpt, model)
+    if config.inference_with_bf16_weights_without_autocast_in_effect:
+        model.use_bf16_weights_for_inference()
+    model.to(device)
 
     qbox = [float(v) for v in args.query_box.split(",")]
     query_img = [F.to_tensor(Image.open(args.query).convert("RGB")).to(device)]
@@ -77,10 +81,14 @@ def main(args):
         detections = gallery_output["boxes"].cpu()
         gallery_feats = gallery_output["embeddings"]
 
-        # Pairwise inner products in float32 for numerical stability. Not cosine: gallery rows carry CWS, and with
-        # companion segments on the query is not unit-norm either.
-        # squeeze(1) (not squeeze()) keeps the per-detection dim when only 1 person is detected.
-        similarities = gallery_feats.float().mm(query_feat.float().view(-1, 1)).squeeze(1)
+        # Not cosine: gallery rows carry CWS, and with companion segments on the query is not unit-norm either.
+        # Confirm gate on: eval_func.py's gated score on the same float64 inputs; off: plain float32 inner products.
+        if config.ctx_confirm_only_gating_test:
+            similarities = _ctx_confirm_only_sim(gallery_feats.double().cpu().numpy(),
+                                                 query_feat.double().cpu().numpy().ravel())
+        else:
+            # squeeze(1) (not squeeze()) keeps the per-detection dim when only 1 person is detected.
+            similarities = gallery_feats.float().mm(query_feat.float().view(-1, 1)).squeeze(1)
 
         # Always into out_dir: writing next to the source images pollutes the dataset folder.
         save_path = os.path.join(args.out_dir, os.path.basename(gallery_img_path))
@@ -88,7 +96,7 @@ def main(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="GLCNet person-search inference / visualization.")
+    parser = argparse.ArgumentParser(description="GLCNet+ person-search inference / visualization.")
     parser.add_argument("--ckpt", required=True, help="Path to checkpoint.")
     parser.add_argument("--query", default="demo_imgs/query.jpg", help="Query image path.")
     parser.add_argument("--query_box", default="0,0,466,943", help="Query box as 'x1,y1,x2,y2'.")

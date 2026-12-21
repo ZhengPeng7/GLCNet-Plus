@@ -4,12 +4,11 @@ class ConfigData:
     def __init__(self, base) -> None:
         # Input image settings (min_size, max_size are defined per-task in task.py)
 
-        # Sentinel person-id assigned to unlabeled people across all datasets
-        # (CUHK-SYSU / PRW / MovieNet-PS). Boxes with this pid are detected but
-        # excluded from labeled-identity matching and OIM's labeled lookup table.
+        # Person id of the unlabeled people in every dataset: their boxes are detection targets but stay out of
+        # labeled-identity matching and the OIM lookup table.
         self.unlabeled_pid = 5555
 
-        # Batch size (batch_size_train is the single source of truth in configs/config.py)
+        # Batch size (batch_size_train: shared default in configs/config.py, per-dataset value in configs/task.py)
         self.batch_size_test = 1
 
         # DataLoader settings

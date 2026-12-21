@@ -1,4 +1,4 @@
-# Customed
+# Project outputs
 ckpts/
 tmp*
 data/
@@ -6,7 +6,6 @@ exp_*
 *.out*
 vis/
 e_preds/
-preempted_attempt_*/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

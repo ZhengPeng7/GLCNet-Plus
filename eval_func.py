@@ -11,7 +11,7 @@ from utils.utils import write_json
 from configs import config
 
 
-CPU_COUNT = config.cpu_cores  # ranking / AP worker processes = the standard environment's cores (configs/misc.py)
+CPU_COUNT = config.cpu_cores  # ranking / AP worker processes (configs/misc.py cpu_cores)
 
 def _compute_iou(a, b):
     x1 = max(a[0], b[0])
@@ -226,8 +226,7 @@ def _process_single_query_protocol(args):
             assert np.abs(query_roi - qboxes[0][:4].astype(np.float64)).sum() <= 0.01, "query_roi must be the first one in pboxes"
 
             feat_g_f64 = feat_g.astype(np.float64)
-            # one BLAS matmul replaces the k2*N scalar dot loop; identical (i,j,weight) tuples/order,
-            # weights differ only at ULP (sum reassociation) so the Hungarian match / ranking is unchanged.
+            # All k2 x N query-gallery similarities in one matmul, as (i, j, weight) edges in row-major order.
             sim_mat = qfeats @ feat_g_f64.T
             graph = [(indx_i, indx_j, float(sim_mat[indx_i, indx_j]))
                      for indx_i in range(sim_mat.shape[0]) for indx_j in range(sim_mat.shape[1])]
@@ -282,7 +281,7 @@ def _process_single_query_protocol(args):
             "query_gt": query_gt,
             "gallery": [],
         }
-        # Top-K only: the full ranked gallery reached ~1.5 GB per PRW eval; metrics above are unaffected.
+        # Top-K only (config.vis_dump_top_k): the full ranked gallery makes a very large file; metrics above are unaffected.
         topN = min(len(imgs), len(inds), config.vis_dump_top_k)
         for k in range(topN):
             new_entry["gallery"].append({
@@ -425,18 +424,6 @@ def eval_search_mvn(
     fname = "TestG{}".format(gallery_size if not use_full_set else 2000)
     protoc = loadmat(osp.join(gallery_dataset.root, "annotation/test/train_test", fname + ".mat"))
     protoc = protoc[fname].squeeze()
-    if len(config.eval_gallery_sizes) > 1:
-        # Multi-size only (datasets/mvn.py unions the pools): queries come from the first size's TestG, and a protocol
-        # image outside this size's own pool would be ranked only because of the union.
-        assert len(protoc) == len(query_dataset), "TestG{} lists {} queries, the query split {}".format(
-            gallery_size, len(protoc), len(query_dataset))
-        for q, anno in zip(protoc["Query"], query_dataset.annotations):
-            roi = q["idlocate"][0, 0][0].astype(np.int32)  # same truncation as datasets/mvn.py _load_queries
-            assert str(q["imname"][0, 0][0]) == anno["img_name"] and np.array_equal(
-                np.r_[roi[:2], roi[:2] + roi[2:]], anno["boxes"][0]), "TestG{}: query order differs from the query split".format(gallery_size)
-        pool = loadmat(osp.join(gallery_dataset.root, "annotation", "pool_{}.mat".format(gallery_size)))["pool"].squeeze()
-        missing = {str(item[0][0]) for g in protoc["Gallery"] for item in g.squeeze()} - {str(a.squeeze()) for a in pool}
-        assert not missing, "TestG{}: {} protocol gallery images not in pool_{}.mat".format(gallery_size, len(missing), gallery_size)
 
     # mapping from gallery image to (det, feat)
     annos = gallery_dataset.annotations
@@ -501,7 +488,7 @@ def eval_search_mvn(
 def _process_single_query_prw(args):
     """Process a single query for PRW dataset (for parallel execution)."""
     (i, query_anno, feat_p, query_det, query_feat,
-     ignore_cam_id, cbgm, k1, k2, topk, dump_enabled) = args
+     cbgm, k1, k2, topk, dump_enabled) = args
     annos = _QUERY_SHARED["annos"]
     name_to_det_feat = _QUERY_SHARED["name_to_det_feat"]
 
@@ -512,9 +499,8 @@ def _process_single_query_prw(args):
     query_imname = query_anno["img_name"]
     query_roi = query_anno["boxes"]
     query_pid = query_anno["pids"]
-    query_cam = query_anno["cam_id"]
 
-    # Find all occurence of this query
+    # Find all occurrences of this query
     gallery_imgs = []
     for x in annos:
         if query_pid in x["pids"] and x["img_name"] != query_imname:
@@ -525,10 +511,7 @@ def _process_single_query_prw(args):
         query_gts[item["img_name"]] = list(map(float, roi.squeeze()))
 
     # Construct gallery set for this query
-    if ignore_cam_id:
-        gallery_imgs = [x for x in annos if x["img_name"] != query_imname]
-    else:
-        gallery_imgs = [x for x in annos if x["img_name"] != query_imname and x["cam_id"] != query_cam]
+    gallery_imgs = [x for x in annos if x["img_name"] != query_imname]
 
     name2sim = {}
     sims = []
@@ -565,8 +548,7 @@ def _process_single_query_prw(args):
             assert np.abs(query_roi - qboxes[0][:4].astype(np.float64)).sum() <= 0.01
 
             feat_g_f64 = feat_g.astype(np.float64)
-            # one BLAS matmul replaces the k2*N scalar dot loop; identical (i,j,weight) tuples/order,
-            # weights differ only at ULP (sum reassociation) so the Hungarian match / ranking is unchanged.
+            # All k2 x N query-gallery similarities in one matmul, as (i, j, weight) edges in row-major order.
             sim_mat = qfeats @ feat_g_f64.T
             graph = [(indx_i, indx_j, float(sim_mat[indx_i, indx_j]))
                      for indx_i in range(sim_mat.shape[0]) for indx_j in range(sim_mat.shape[1])]
@@ -642,7 +624,6 @@ def eval_search_prw(
     k2=4,
     det_thresh=0.5,
     cbgm=False,
-    ignore_cam_id=True,
     num_workers=CPU_COUNT,
     vis_dump_path=None,
 ):
@@ -651,8 +632,6 @@ def eval_search_prw(
     gallery_feat (list of ndarray): n_det x D features per image
     query_feat (list of ndarray): D dimensional features per query image
     det_thresh (float): filter out gallery detections whose scores below this
-    ignore_cam_id (bool): Set to True acoording to CUHK-SYSU,
-                        although it's a common practice to focus on cross-cam match only.
     num_workers (int): number of parallel workers
     vis_dump_path (str): where to dump the qualitative per-query ranking; None skips the dump
     """
@@ -681,7 +660,7 @@ def eval_search_prw(
         query_feat = query_feats[i] if cbgm and len(query_feats) > i else None
         args_list.append((
             i, query_anno, feat_p, query_det, query_feat,
-            ignore_cam_id, cbgm, k1, k2, topk, vis_dump_path is not None
+            cbgm, k1, k2, topk, vis_dump_path is not None
         ))
 
     # Parallel processing

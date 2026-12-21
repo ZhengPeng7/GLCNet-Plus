@@ -133,19 +133,11 @@ def build_backbone(bb_name, pretrained=True):
 
 
 def _build_backbone_and_head(bb_name, pretrained):
-    from models.backbones.dino_v3 import dino_v3_b, dino_v3_l
-    dino_builders = {
-        'dino_v3_b': dino_v3_b,
-        'dino_v3_l': dino_v3_l,
-    }
-    if bb_name not in dino_builders:
-        raise ValueError(f'Unknown backbone: {bb_name}')
-
-    dino_model = dino_builders[bb_name](out_indices=config.dino_v3_out_indices)
+    from models.backbones.dino_v3 import create_dino_v3
+    dino_model = create_dino_v3(config.dino_v3_timm_name, out_indices=config.dino_v3_out_indices)
     if pretrained:
         dino_model = load_weights(dino_model, bb_name)
 
-    out_channels = config.bb_out_channels_collection[bb_name]
-    backbone = DinoBackbone(dino_model, out_channels)
+    backbone = DinoBackbone(dino_model, config.bb_out_channels)
     box_head = build_roi_head(config.roi_head_stage1, backbone)
     return backbone, box_head

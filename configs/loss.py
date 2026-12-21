@@ -2,38 +2,47 @@
 
 class ConfigLoss:
     def __init__(self, base) -> None:
-        # OIM Loss settings (cq_size is defined per-task in task.py)
-        self.oim_momentum = 0.5
-        self.oim_scalar = 20.0  # off: 30.0
-        # Cross-batch memory of per-(identity, frame) embeddings + multi-positive loss (losses/xbm.py). Not multi-GPU
-        # compatible (each process keeps its own queue; asserts under DDP): turn it off for multi-GPU training.
-        self.oim_xbm_multi_pos = True  # single GPU only (see above); off: False
-        self.xbm_size = 4096
-        self.xbm_start_epoch = base.warmup_epochs + 1  # the loss joins after LR warmup; the queue fills from step 1
-        # xbm entries = the GT (exact) box of each (identity, frame), anchors = labeled non-GT (loose) boxes only.
-        self.xbm_exact_memory = self.oim_xbm_multi_pos  # off: False
-        assert self.oim_xbm_multi_pos or not self.xbm_exact_memory, 'xbm_exact_memory needs the xbm queue (oim_xbm_multi_pos)'
-        # LambdaRank term with exact AP-swap pair weights on the xbm queue, added to the multi-positive loss (losses/xbm.py);
-        # kappa = oim_scalar, weight = lw_box_reid_xbm. Follows oim_xbm_multi_pos, so turning xbm off turns it off too.
-        self.xbm_lambda_ap = self.oim_xbm_multi_pos  # off: False
-        assert self.oim_xbm_multi_pos or not self.xbm_lambda_ap, 'xbm_lambda_ap needs the xbm queue (oim_xbm_multi_pos)'
-        # KL of the anchor's softmax over the other LUT identities to the mean of that distribution over its identity's xbm entries
-        # from another scene cluster (teacher detached); weight ramps 0 -> 1 over xbm_profile_kd_ramp_epochs from xbm_start_epoch.
-        self.xbm_scene_cluster_profile_kd_weight = 1.0  # off: 0.0
-        self.xbm_profile_kd_ramp_epochs = 1
-        assert self.oim_xbm_multi_pos or not self.xbm_scene_cluster_profile_kd_weight, 'the profile KD reads the xbm queue'
-        # Scene clusters (models/modules/scene_cluster.py): before training, train.py k-means (seeded) the training frames'
-        # L2-normalised mean valid feat_res3 token into scene_cluster_k centroids, a model buffer; a frame takes its nearest centroid.
-        self.scene_cluster_k = {'PRW': 6, 'CUHK-SYSU': 16}.get(base.task)  # no cluster count has been chosen for MVN
-        self.scene_clusters_enabled = self.xbm_scene_cluster_profile_kd_weight > 0
-        assert not self.scene_clusters_enabled or self.scene_cluster_k is not None, \
-            f'scene clusters: no scene_cluster_k for task {base.task} (set one above, or xbm_scene_cluster_profile_kd_weight = 0.0)'
+        # Loss dashboard: every training loss term by its loss_dict / training.log name -> weight; the total loss is the weighted sum.
+        # 0 = off: a re-ID row is not computed and a memory no row uses is not built; a detection row is left out of the total.
+        self.loss_weights = {
+            # Detection: torchvision RPN, stage-1 Faster R-CNN head and stage-2 box regressor (losses/det.py)
+            'loss_rpn_reg': 1,                  # RPN anchor box regression (smooth L1)
+            'loss_rpn_cls': 1,                  # RPN objectness (binary cross-entropy)
+            'loss_proposal_reg': 10,            # stage-1 box regression (smooth L1)
+            'loss_proposal_cls': 1,             # stage-1 person / background cross-entropy
+            'loss_box_reg': 1,                  # stage-2 (second) box regression (smooth L1)
+            # Re-ID on the OIM memory (losses/oim.py): LUT of labeled identities + circular queue (CQ) of unlabeled boxes (oim_unlabeled_circular_queue)
+            'loss_box_reid': 1,                 # OIM: softmax over [LUT; CQ]
+            'loss_box_reid_cosface': 0,         # the same softmax, own-identity logit lowered by oim_scalar * reid_cosface_margin (CosFace)
+            # Re-ID on the xbm queue (losses/xbm.py), one entry per (identity, frame); the queue is built iff one of these three rows
+            # is > 0. Under several processes every rank's queue holds all ranks' entries.
+            'loss_box_reid_xbm': 1,             # multi-positive softmax over the queue; off: 0
+            'loss_box_reid_xbm_lambda_ap': 1,   # LambdaRank with exact AP-swap pair weights over the queue; off: 0
+            'loss_box_reid_xbm_triplet': 0,     # triplet over the queue: hardest positive vs hardest negative cosine, margin reid_triplet_margin
+        }
+        assert all(w >= 0 for w in self.loss_weights.values()), f'loss_weights: negative or NaN weight in {self.loss_weights}'
+        # Memories, each built iff one of its rows is on; the group-context segments (configs/model.py) read the OIM memory's LUT.
+        w = self.loss_weights
+        self.oim_enabled = w['loss_box_reid'] > 0 or w['loss_box_reid_cosface'] > 0
+        self.xbm_enabled = w['loss_box_reid_xbm'] > 0 or w['loss_box_reid_xbm_lambda_ap'] > 0 or w['loss_box_reid_xbm_triplet'] > 0
+        assert self.oim_enabled or not base.companion_enabled, ('group context (companion_segments) reads the OIM LUT (mean row, PCA basis): '
+                                                                 'set loss_box_reid or loss_box_reid_cosface > 0, or companion_segments = []')
 
-        # Detection loss weights
-        self.lw_rpn_reg = 1
-        self.lw_rpn_cls = 1
-        self.lw_proposal_reg = 10
-        self.lw_proposal_cls = 1
-        self.lw_box_reg = 1
-        self.lw_box_reid = 1
-        self.lw_box_reid_xbm = 1
+        # OIM memory; oim_scalar also scales the multi-positive and LambdaAP logits on the xbm queue.
+        self.oim_momentum = 0.5
+        self.oim_scalar = 20.0  # GLCNet: 30.0
+        self.reid_cosface_margin = 0.35
+        # Circular queue of unlabeled boxes in the OIM memory: on = its cq_size rows (per dataset, configs/task.py) are extra negative
+        # classes of the OIM softmax; off = 0 rows, unlabeled boxes only enter the cross-entropy as ignore_index.
+        self.oim_unlabeled_circular_queue = False
+        self.cq_size = base.dataset_settings[base.task]['cq_size'] if self.oim_unlabeled_circular_queue else 0
+        assert self.oim_enabled or not self.oim_unlabeled_circular_queue
+        assert not self.oim_unlabeled_circular_queue or self.cq_size > 0
+        # xbm queue
+        self.xbm_size = 4096
+        self.xbm_start_epoch = base.warmup_epochs + 1  # the queue rows join after LR warmup; the queue fills from step 1
+        # xbm entries = the GT (exact) box of each (identity, frame), anchors = labeled non-GT (loose) boxes only.
+        self.xbm_exact_memory = self.xbm_enabled  # off: False
+        assert self.xbm_enabled or not self.xbm_exact_memory, \
+            'xbm_exact_memory needs the xbm queue: loss_box_reid_xbm, loss_box_reid_xbm_lambda_ap or loss_box_reid_xbm_triplet > 0'
+        self.reid_triplet_margin = 0.3

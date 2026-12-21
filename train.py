@@ -13,10 +13,7 @@ if pytorch_version_tuple >= (2, 5, 0):
     os.environ[alloc_conf_key] = 'expandable_segments:True'
 
 from datasets import build_test_loader, build_train_loader
-from datasets.build import build_dataset, collate_fn
 from models.glcnet import GLCNet
-from models.modules.scene_cluster import frame_scene_codes, kmeans
-from utils.transforms import build_transforms
 from utils.utils import mkdir, set_random_seed, MetricLogger, SmoothedValue, append_jsonl
 from configs import config
 from eval import evaluate_performance, build_eval_record
@@ -29,9 +26,10 @@ accelerator = accelerate.Accelerator(
     mixed_precision=config.mixed_precision,
     gradient_accumulation_steps=1,
     kwargs_handlers=[
-        accelerate.utils.InitProcessGroupKwargs(backend="nccl", timeout=datetime.timedelta(seconds=3600)),
-        # broadcast_buffers=False: the OIM banks (lut / cq / header_cq; lut_z / cq_z with companion segments) are synced by the all-gather in OIMLoss._update_banks;
-        # a rank-0 re-broadcast would drop ranks 1..N's updates. BN running stats are not synced; eval and epoch_best.pth use rank 0's.
+        # Kept equal to eval.py, whose Accelerator is built first (import above) and is the one that sets the process-group timeout.
+        accelerate.utils.InitProcessGroupKwargs(backend="nccl", timeout=datetime.timedelta(hours=6)),
+        # broadcast_buffers=False: the OIM banks and the xbm queue stay equal across ranks through all-gathers (OIMLoss._update_banks,
+        # XBMLoss._enqueue), so no per-step broadcast is needed. BN running stats are not synced; eval, epoch_best.pth and epoch_last.pth use rank 0's.
         accelerate.utils.DistributedDataParallelKwargs(find_unused_parameters=False, broadcast_buffers=False)],
 )
 
@@ -50,19 +48,14 @@ def train_one_epoch(model, optimizer, data_loader, epoch, output_dir, tb_writer=
     for i, (images, targets) in enumerate(
         metric_logger.log_every(data_loader, config.disp_period, header)
     ):
-        if config.xbm_scene_cluster_profile_kd_weight > 0:
-            # Linear 0 -> 1 over xbm_profile_kd_ramp_epochs, per iteration, from xbm_start_epoch on.
-            done = (epoch - config.xbm_start_epoch) * len(data_loader) + i + 1
-            ramp = min(max(done / (config.xbm_profile_kd_ramp_epochs * len(data_loader)), 0.0), 1.0)
-            accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.xbm_loss.kd_ramp.fill_(ramp)
         with accelerator.accumulate(model):
             with accelerator.autocast():
                 loss_dict = model(images, targets)
                 # Sum losses in float32 for numerical stability with bf16/fp16
                 loss = sum(loss_v.float() for loss_v in loss_dict.values())
             accelerator.backward(loss)
-            if config.clip_gradients > 0:
-                accelerator.clip_grad_value_(model.parameters(), config.clip_gradients)
+            if config.clip_gradients_global_norm > 0:
+                accelerator.clip_grad_norm_(model.parameters(), config.clip_gradients_global_norm)
             optimizer.step()
             optimizer.zero_grad()
 
@@ -83,34 +76,9 @@ def train_one_epoch(model, optimizer, data_loader, epoch, output_dir, tb_writer=
                     tb_writer.add_scalar(f'Loss/{k}', v, step)
 
 
-@torch.no_grad()
-def prescan_scene_clusters(model, device, output_dir):
-    """Once before training: every training frame (test transform, batch 1, eval mode) through the model's frozen backbone,
-    k-means (seed config.seed) of the frame scene codes into config.scene_cluster_k centroids, copied into the model's buffer;
-    the fit is also saved as <run dir>/scene_clusters.pt (a record, never read back). Draws no global RNG. Returns the training.log line."""
-    t0 = time.time()
-    dataset = build_dataset(config.task, config.data_root, build_transforms(is_train=False), 'train', verbose=False)
-    loader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=False, num_workers=config.num_workers_test,
-                                         collate_fn=collate_fn, generator=torch.Generator())
-    model.eval()
-    codes = []
-    with accelerator.autocast():
-        for images, _ in loader:
-            image_list, _ = model.transform([img.to(device) for img in images])
-            codes.append(frame_scene_codes(model.backbone(image_list.tensors)['feat_res3'], image_list.image_sizes).cpu())
-    model.train()
-    centroids, assign, iters = kmeans(torch.cat(codes), config.scene_cluster_k, config.seed)
-    seconds = round(time.time() - t0, 1)
-    path = os.path.join(output_dir, 'scene_clusters.pt')
-    mkdir(output_dir)
-    torch.save({'centroids': centroids, 'assign': assign, 'img_names': list(dataset.imgs), 'kmeans_iters': iters}, path)
-    model.roi_heads.scene_centroids.copy_(centroids)
-    counts = torch.bincount(assign, minlength=config.scene_cluster_k).tolist()
-    return (f"scene_clusters prescan: {len(assign)} training frames, k={config.scene_cluster_k}, frames_per_cluster={counts}, "
-            f"kmeans_iters={iters}, {seconds} s ({path})")
-
-
 def main(args):
+    assert accelerator.num_processes == config.train_num_processes, (
+        f'{accelerator.num_processes} training process(es) started, but train_num_processes = {config.train_num_processes} in configs/train.py')
     # Override output_dir if --ckpt_dir is specified
     output_dir = args.ckpt_dir if args.ckpt_dir else config.output_dir
     epochs = config.max_epochs
@@ -143,13 +111,9 @@ def main(args):
         nesterov=config.sgd_nesterov,
     )
 
-    scene_cluster_line = prescan_scene_clusters(model, device, output_dir) if config.scene_clusters_enabled else None
-    if scene_cluster_line:
-        print(scene_cluster_line)
-
     # accelerate preparation
-    # Only train_loader is sharded across processes. gallery/query loaders stay full so the
-    # main-process eval (below) sees the complete dataset on every process count (1 or N).
+    # Only train_loader is sharded here: gallery/query loaders stay full for the main-process eval (below), or hold this
+    # process's shard with eval_on_all_processes (datasets/build.py).
     train_loader, model, optimizer = accelerator.prepare(train_loader, model, optimizer)
     if config.torch_compile:
         model = torch.compile(model)
@@ -160,8 +124,7 @@ def main(args):
         optimizer, milestones=config.multistep_milestones, gamma=config.multistep_gamma
     )
 
-    # One chainable LinearLR spanning ALL warmup epochs (constructing it applies start_factor at once);
-    # rebuilding it per epoch would reset lr to 0.1x at every warmup-epoch start.
+    # One chainable LinearLR over all warmup epochs, stepped per iteration (constructing it applies start_factor at once).
     warmup_scheduler = None
     if config.warmup_enabled and config.warmup_epochs > 0:
         warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
@@ -193,46 +156,34 @@ def main(args):
     start_time = time.time()
     # Truncates once here at run start; every later writer (train_one_epoch) appends.
     main_logger = MetricLogger(log_file=os.path.join(output_dir, 'training.log'), append=False, main_process=accelerator.is_main_process)
-    if scene_cluster_line:
-        main_logger.log(scene_cluster_line)
     best_score, best_epoch, best_mAP, best_top1 = 0.0, 0, 0.0, 0.0
     for epoch in range(1, epochs+1):
         main_logger.log('Epoch {}:'.format(epoch))
-        if config.oim_xbm_multi_pos:
+        if config.xbm_enabled:
             accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.xbm_loss.active.fill_(float(epoch >= config.xbm_start_epoch))
         train_one_epoch(model, optimizer, train_loader, epoch, output_dir, tb_writer, warmup_scheduler)
-        if config.occl_feat_erase and accelerator.is_main_process:
-            main_logger.log(accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.describe_occlusion())
         if config.mps_roi_sampling != 'bilinear' and accelerator.is_main_process:
             main_logger.log(accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.describe_token_sampling())
         # Classic semantics (matches SeqNet): step every epoch, so milestone N means
         # "decay after N epochs" regardless of warmup.
         lr_scheduler.step()
         if config.companion_enabled:
-            # Every rank refreshes from its own LUT copy (kept identical by OIMLoss._update_banks); rank 0 logs. Multi-GPU has
-            # never run, so cross-rank equality of the refreshed basis is unverified.
+            # Every rank refreshes from its own LUT copy (kept identical by OIMLoss._update_banks); rank 0 logs.
             roi_heads = accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads
             roi_heads.refresh_companion_basis()
             if accelerator.is_main_process:
                 main_logger.log(roi_heads.describe_companion())
-        if config.xbm_scene_cluster_profile_kd_weight > 0 and accelerator.is_main_process:
-            main_logger.log(accelerator.unwrap_model(model, keep_torch_compile=False).roi_heads.describe_scene_clusters())
 
-        if(
-            epoch >= epochs or
-            (
-                epoch % config.eval_period == 0 and
-                epoch >= min(config.eval_start_epoch, epochs-3)
-            ) or
-            (
-                'MVN' in config.task and
-                epoch % 5 == 0
-            )
-        ):
-            # Eval (inference + metrics) runs on the main process only, over the full (un-sharded)
-            # gallery/query loaders, using the unwrapped model so no DDP collectives fire during the
-            # solo eval. Other ranks skip straight to the unconditional epoch barrier below.
-            if accelerator.is_main_process:
+        # Evaluate from eval_start_epoch on, and always the last epoch; a start beyond the run (shortened runs) falls back to
+        # epochs-3. With eval_only_last_ckpt, the last epoch only.
+        eval_from = config.eval_start_epoch if config.eval_start_epoch <= epochs else epochs - 3
+        if epoch >= epochs or (not config.eval_only_last_ckpt and epoch % config.eval_period == 0 and epoch >= eval_from):
+            if config.eval_only_last_ckpt and accelerator.is_main_process:
+                # Before the eval, which changes no tensor: an eval that fails or scores 0 still leaves the weights.
+                torch.save(accelerator.unwrap_model(model, keep_torch_compile=False).state_dict(), os.path.join(output_dir, "epoch_last.pth"))
+            # Eval runs on the unwrapped model so no DDP collectives fire during it, on the main process only, the others
+            # skipping to the barrier below; with eval_on_all_processes the others extract their share and get None here.
+            if accelerator.is_main_process or config.eval_on_all_processes:
                 metrics = evaluate_performance(
                     accelerator.unwrap_model(model, keep_torch_compile=False),
                     gallery_loader,
@@ -243,6 +194,7 @@ def main(args):
                     use_cbgm=use_cbgm,
                     results_dir=output_dir,
                 )
+            if accelerator.is_main_process:
                 mAP, top1 = metrics["mAP"], metrics["top1"]
                 # Main-process-only block, so this append has a single writer by construction.
                 if config.results_log_enabled:
@@ -251,7 +203,12 @@ def main(args):
                         os.path.join(output_dir, "epochs_eval.jsonl"),
                     )
                 score = round(float(mAP + top1 * 0.5), 4)
-                if score > best_score:
+                if config.eval_only_last_ckpt:
+                    # The one eval is the result; a zero score leaves no result row, as with off.
+                    if score > 0:
+                        best_score, best_epoch, best_mAP, best_top1, best_metrics = score, epoch, mAP, top1, metrics
+                    main_logger.log(f'Epoch {epoch}: mAP={mAP:.4f}, top-1={top1:.4f}, score={score:.4f}')
+                elif score > best_score:
                     best_score, best_epoch, best_mAP, best_top1, best_metrics = score, epoch, mAP, top1, metrics
                     main_logger.log(f'New best! Epoch {epoch}: mAP={mAP:.4f}, top-1={top1:.4f}, score={score:.4f}')
                     if config.save_best_ckpt:
@@ -264,12 +221,13 @@ def main(args):
         tb_writer.close()
     accelerator.end_training()
     # The run's result row = the one source 'train' row of eval_results.jsonl; written before "Total training time",
-    # since a re-created idle attempt keeps (and never trains again) a run whose training.log has that line.
+    # so a training.log that has that line always has its result row.
     if accelerator.is_main_process and config.results_log_enabled:
         if best_epoch == 0:
             raise RuntimeError('no evaluation scored above 0: no best epoch, no result row')
         append_jsonl(
-            build_eval_record(best_metrics, output_dir, ckpt=os.path.join(output_dir, "epoch_best.pth") if config.save_best_ckpt else None,
+            build_eval_record(best_metrics, output_dir, ckpt=os.path.join(output_dir, "epoch_last.pth") if config.eval_only_last_ckpt else
+                              os.path.join(output_dir, "epoch_best.pth") if config.save_best_ckpt else None,
                               use_cbgm=use_cbgm, epoch=best_epoch, source="train"),
             os.path.join(output_dir, "eval_results.jsonl"),
         )
@@ -277,7 +235,8 @@ def main(args):
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     main_logger.log(f"Total training time {total_time_str}")
     if best_epoch > 0:
-        main_logger.log(f"Best model: Epoch {best_epoch}, mAP={best_mAP:.4f}, top-1={best_top1:.4f}, score={best_score:.4f}")
+        main_logger.log(f"{'Last epoch model' if config.eval_only_last_ckpt else 'Best model'}: Epoch {best_epoch}, mAP={best_mAP:.4f}, "
+                        f"top-1={best_top1:.4f}, score={best_score:.4f}")
 
 
 if __name__ == "__main__":

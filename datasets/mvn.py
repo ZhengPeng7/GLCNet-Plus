@@ -54,11 +54,9 @@ class MVN(BaseDataset):
         """
         assert self.split in ("train", "gallery")
         if self.split == "gallery":
-            # One feature pass serves every evaluated size: the pools are not nested, so take their union, first size's
-            # pool first; dedup also keeps the in-place xywh->xyxy conversion below from running twice on an image.
-            return list(dict.fromkeys(
-                str(a.squeeze()) for n in config.eval_gallery_sizes
-                for a in loadmat(osp.join(self.root, "annotation", "pool_{}.mat".format(n)))["pool"].squeeze()))
+            pool = loadmat(osp.join(self.root, "annotation", "pool_{}.mat".format(self.gallery_size)))["pool"].squeeze()
+            # Dedup keeps the in-place xywh->xyxy conversion below from running twice on an image.
+            return list(dict.fromkeys(str(a.squeeze()) for a in pool))
         # training images
         train_imgs = self._load_train_mat()
         training_imgs = []

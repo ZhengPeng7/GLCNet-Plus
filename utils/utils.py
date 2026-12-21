@@ -119,9 +119,8 @@ class MetricLogger(object):
         log_msg = self.delimiter.join([header, "[{0" + space_fmt + "}/{1}]", "time: {time_now}", "{meters}"])
         for obj in iterable:
             yield obj
-            # Gate on main_process here as well: non-main ranks never update the meters
-            # (train.py logs on the main process only), so formatting str(self) there would
-            # touch empty meters and crash.
+            # Main process only: the other ranks never update the meters (train.py logs on the main process only), and
+            # formatting str(self) on empty meters would crash.
             if self.main_process and (i % print_freq == 0 or i == len(iterable) - 1):
                 time_now = time.asctime(time.gmtime())
                 message_to_log = log_msg.format(i, len(iterable), time_now=time_now, meters=str(self))
@@ -171,8 +170,8 @@ def append_jsonl(record, fpath):
 def git_short_sha(path=None):
     """Short HEAD sha of the repo containing `path`, plus `-dirty` if tracked files differ, or None.
 
-    A cell copy has no .git: its source_commit.txt (scripts/make_a_copy.sh; there dirty also counts untracked files)
-    gives the commit it was copied from, in the same '<sha7>[-dirty]' form.
+    A copy of the repo without .git can carry a source_commit.txt ('<sha40> dirty=<0|1>', dirty also counting untracked
+    files): it is read first and gives the commit the copy was made from, in the same '<sha7>[-dirty]' form.
     Best-effort provenance only: a missing git, a detached worktree or a non-repo copy must
     never break an evaluation, so failures degrade to None instead of raising.
     """

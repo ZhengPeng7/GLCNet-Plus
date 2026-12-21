@@ -1,14 +1,15 @@
-"""Collect GLCNet evaluation results from one or more directories into ranked and averaged tables.
+"""Collect GLCNet+ evaluation results from one or more directories into ranked and averaged tables.
 
 Reads the JSONL rows of `eval_results.jsonl` (each run's result row, written by train.py at the end of
 training, plus any standalone eval.py rows) and `epochs_eval.jsonl` (train.py's per-epoch inline evaluation),
-found by walking every given path. Any number of paths is accepted -- a single run dir, a cell, a whole
-experiment group, or a mix.
+found by walking every given path. Any number of paths is accepted -- a single run dir, a code copy holding
+several runs, a directory of such copies, or a mix.
 
 Two views are produced:
-  * ranking  -- one row per run (its best evaluation by the ranking metric), sorted best first
-  * summary  -- one row per cell: mean +- std (ddof=1) over that cell's runs, so a repeated
-                experiment reports a spread instead of a single lucky number
+  * ranking  -- one row per run (its best evaluation by the ranking metric among the rows of one inference way:
+                the training-time way, or with --bf16-inference bf16 weights without autocast), sorted best first
+  * summary  -- one row per --group-by value (default 'cell' = the name of the code tree a run started from):
+                mean +- std (ddof=1) over its runs, so repeated runs report a spread instead of a single number
 
 Rows with status != 'ok' never enter the statistics: eval.py records a failed evaluation as
 mAP=0 so checkpoint selection keeps working, and silently averaging those zeros would corrupt
@@ -16,9 +17,10 @@ every number downstream. They are counted and reported separately.
 
 Usage:
   python tools/collect_results.py ckpts/                                   # this repo's runs
-  python tools/collect_results.py ../exps/exps_now/<group>                 # a whole group
-  python tools/collect_results.py cellA cellB --metric top1 --format latex
+  python tools/collect_results.py ../copies/                                # every code copy under a directory
+  python tools/collect_results.py copyA copyB --metric top1 --format latex
   python tools/collect_results.py ckpts/ --source train --out /tmp/curve.md
+  python tools/collect_results.py ckpts/ --bf16-inference                  # rank the eval.py rows of bf16 weights
 """
 import argparse
 import json
@@ -30,7 +32,9 @@ LOG_FILES = {'eval': 'eval_results.jsonl', 'train': 'epochs_eval.jsonl'}
 METRICS = ['mAP', 'top1', 'top5', 'top10', 'det_recall', 'det_ap']
 # Fields that define the evaluation protocol: rows differing in any of them are NOT comparable
 # (e.g. a use_gt upper-bound run would silently win a group's "best" slot).
-PROTOCOL_KEYS = ('cbgm', 'use_gt', 'gallery_size', 'task')
+PROTOCOL_KEYS = ('cbgm', 'use_gt', 'gallery_size', 'task', 'inference_with_bf16_weights_without_autocast')
+# A row without the field ran float32 weights under autocast.
+PROTOCOL_DEFAULTS = {'inference_with_bf16_weights_without_autocast': False}
 
 
 def load_records(roots, source):
@@ -57,11 +61,20 @@ def load_records(roots, source):
     return records, files
 
 
-def best_per_run(records, metric, group_key):
-    """Best row per (group, run_dir), keyed so repeated runs of one cell stay separable."""
+def is_bf16_inference_row(r):
+    """Evaluated with bf16 weights and no autocast; training-time evaluations and rows without the field are not."""
+    key = 'inference_with_bf16_weights_without_autocast'
+    return bool(r.get(key, PROTOCOL_DEFAULTS[key]))
+
+
+def best_per_run(records, metric, group_key, bf16_inference=False):
+    """Best row per (group, run_dir) among the rows of one inference way (bf16_inference: bf16 weights without autocast,
+    else the training-time way), keyed so repeated runs of one group stay separable."""
     best = {}
     for r in records:
         if r.get('status') != 'ok' or r.get(metric) is None:
+            continue
+        if is_bf16_inference_row(r) != bf16_inference:
             continue
         key = (r.get(group_key) or '?', r.get('run_dir') or '?')
         if key not in best or r[metric] > best[key][metric]:
@@ -97,7 +110,7 @@ def protocol_warnings(records, group_key):
     for group, rows in sorted(by_group.items()):
         mixed = {}
         for key in PROTOCOL_KEYS:
-            values = sorted({repr(r.get(key)) for r in rows})
+            values = sorted({repr(r.get(key, PROTOCOL_DEFAULTS.get(key))) for r in rows})
             if len(values) > 1:
                 mixed[key] = values
         if mixed:
@@ -113,8 +126,8 @@ def _fmt(value, pct=True):
     return f'{value * 100:.2f}' if pct else f'{value:.4f}'
 
 
-def render_markdown(best, summary, metric, group_key, skipped, warnings=()):
-    out = [f'# GLCNet results (ranking metric: {metric}, values in %)', '']
+def render_markdown(best, summary, metric, group_key, skipped, warnings=(), way='', other_way=0):
+    out = [f'# GLCNet+ results (ranking metric: {metric}, values in %)', '']
     out += [f'## Summary by {group_key} (mean +- std over runs, ddof=1)', '',
             f'| rank | {group_key} | runs | {metric} mean | std |',
             '|---|---|---|---|---|']
@@ -135,13 +148,16 @@ def render_markdown(best, summary, metric, group_key, skipped, warnings=()):
 
     if skipped:
         out += ['', f'> {skipped} row(s) with status != "ok" were excluded from all statistics.']
+    if other_way:
+        out += ['', f'> Ranked: rows of {way}; {other_way} ok row(s) of the other inference way were left out '
+                    '(--bf16-inference picks which way is ranked).']
     for warning in warnings:
         out += ['', f'> WARNING: {warning}']
     return '\n'.join(out)
 
 
 def render_latex(best, metric):
-    """LaTeX-ish '&' rows, matching the sibling project's table convention."""
+    """LaTeX-ish '&' rows."""
     header = ['Cell', 'Method', 'Epoch'] + METRICS
     lines = ['& ' + ' & '.join(header) + ' &']
     for row in sorted(best.values(), key=lambda r: r[metric], reverse=True):
@@ -163,6 +179,8 @@ def main():
                         help='What repeated runs are averaged over.')
     parser.add_argument('--format', default='md', choices=['md', 'latex', 'both'])
     parser.add_argument('--out', default='', help='Write to this file instead of stdout.')
+    parser.add_argument('--bf16-inference', action='store_true',
+                        help='Rank rows evaluated with bf16 weights and no autocast instead of the training-time way.')
     args = parser.parse_args()
 
     records, files = load_records(args.roots, args.source)
@@ -170,18 +188,20 @@ def main():
         sys.exit(f'No {" or ".join(sorted(set(LOG_FILES.values())))} found under: {", ".join(args.roots)}')
     skipped = sum(1 for r in records if r.get('status') != 'ok')
 
-    best = best_per_run(records, args.metric, args.group_by)
+    way = 'bf16 weights without autocast' if args.bf16_inference else 'the training-time inference way'
+    other_way = sum(1 for r in records if r.get('status') == 'ok' and is_bf16_inference_row(r) != args.bf16_inference)
+    best = best_per_run(records, args.metric, args.group_by, args.bf16_inference)
     if not best:
         sys.exit(f'Found {len(records)} row(s) in {len(files)} file(s) but none usable '
-                 f'(status ok + non-null {args.metric}).')
+                 f'(status ok + non-null {args.metric} + {way}; {other_way} ok row(s) of the other way; --bf16-inference picks which way is ranked).')
     summary = summarize(best, args.metric)
-    warnings = protocol_warnings(records, args.group_by)
+    warnings = protocol_warnings([r for r in records if is_bf16_inference_row(r) == args.bf16_inference], args.group_by)
     for warning in warnings:
         print(f'[collect] WARNING: {warning}', file=sys.stderr)
 
     parts = []
     if args.format in ('md', 'both'):
-        parts.append(render_markdown(best, summary, args.metric, args.group_by, skipped, warnings))
+        parts.append(render_markdown(best, summary, args.metric, args.group_by, skipped, warnings, way, other_way))
     if args.format in ('latex', 'both'):
         parts.append(render_latex(best, args.metric))
     text = '\n\n'.join(parts)
@@ -194,7 +214,7 @@ def main():
     else:
         print(text)
         print(f'\n[collect] {len(records)} rows from {len(files)} file(s); '
-              f'{len(best)} run(s) ranked; {skipped} excluded.', file=sys.stderr)
+              f'{len(best)} run(s) ranked; {skipped} excluded; {other_way} of the other inference way left out.', file=sys.stderr)
 
 
 if __name__ == '__main__':

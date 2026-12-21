@@ -1,10 +1,13 @@
 import math
+from collections import OrderedDict
 from copy import deepcopy
 from itertools import combinations_with_replacement
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from timm.layers.pos_embed_sincos import RotaryEmbeddingDinoV3
 from torch.nn import init
 from torch.utils.checkpoint import checkpoint
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
@@ -14,23 +17,25 @@ from torchvision.models.detection.transform import GeneralizedRCNNTransform
 from torchvision.ops import MultiScaleRoIAlign, roi_align
 from torchvision.ops import boxes as box_ops
 
-from losses.oim import OIMLoss
-from losses.xbm import XBMLambdaAPLoss, XBMMultiPosLoss, XBMSceneProfileLambdaAPLoss, XBMSceneProfileLoss
+from losses.oim import OIMLoss, memory_dtype
+from losses.xbm import XBMLoss
 from losses.det import detection_losses
+from losses.dashboard import weigh_losses
 from configs import config
 from models.modules import (
     MultiPartSpliter,
     build_norm_layer_1d,
 )
-from models.modules.scene_cluster import frame_scene_codes, nearest_cluster
+from models.modules.parts import DinoBlockHead
+from models.modules.scene_context_original import ContextExtractorPlain, scene_context_rows
 from models.backbones import build_backbone, build_roi_head
+from models.backbones.build_backbone import DinoRes4Head
 
 
 class GLCNet(nn.Module):
     def __init__(self):
         super(GLCNet, self).__init__()
         print('Using backbone:', config.bb)
-        assert config.bb in config.bb_out_channels_collection, f'Unsupported backbone: {config.bb}'
         backbone, box_head = build_backbone(config.bb, pretrained=True)
 
         anchor_generator = AnchorGenerator(
@@ -68,6 +73,15 @@ class GLCNet(nn.Module):
             featmap_names=["feat_res3"], output_size=config.roi_pool_output_size, sampling_ratio=config.roi_pool_sampling_ratio
         )
         box_predictor = BBoxRegressor(config.roi_head_box_channels[2], num_classes=2, bn_neck=config.roi_head_bn_neck)
+        if config.scene_context != 'none':
+            # Built here, before the MPM head and the NAE projectors: moving it changes the random initial values of later modules.
+            if config.scene_extractor_pointwise_convs:
+                # Drawn on a forked RNG; the 3x3 extractor below still draws and is dropped, so later modules start as with it off.
+                with torch.random.fork_rng(devices=[]):
+                    pointwise_extractor = ContextExtractorPlain(config.scene_context_len, kernel_size=1)
+            cxt_scene_extractor = ContextExtractorPlain(config.scene_context_len)
+            if config.scene_extractor_pointwise_convs:
+                cxt_scene_extractor = pointwise_extractor
 
         if config.multi_part_matching:
             self.mps = MultiPartSpliter()
@@ -97,10 +111,13 @@ class GLCNet(nn.Module):
             detections_per_img=config.roi_head_detections_per_image_test,
             mps=self.mps if config.multi_part_matching else None,
         )
+        if config.scene_context != 'none':
+            roi_heads.cxt_scene_extractor = cxt_scene_extractor
 
         transform = GeneralizedRCNNTransform(
             min_size=config.input_min_size,
             max_size=config.input_max_size,
+            fixed_size=config.input_fixed_size,
             image_mean=[0.485, 0.456, 0.406],
             image_std=[0.229, 0.224, 0.225],
         )
@@ -109,15 +126,6 @@ class GLCNet(nn.Module):
         self.rpn = rpn
         self.roi_heads = roi_heads
         self.transform = transform
-
-        # loss weights
-        self.lw_rpn_reg = config.lw_rpn_reg
-        self.lw_rpn_cls = config.lw_rpn_cls
-        self.lw_proposal_reg = config.lw_proposal_reg
-        self.lw_proposal_cls = config.lw_proposal_cls
-        self.lw_box_reg = config.lw_box_reg
-        self.lw_box_reid = config.lw_box_reid
-        self.lw_box_reid_xbm = config.lw_box_reid_xbm
 
     def inference(self, images, targets=None, query_img_as_gallery=False):
         """
@@ -149,6 +157,9 @@ class GLCNet(nn.Module):
             box_features = self.roi_heads.reid_head(box_features)
             if config.multi_part_matching:
                 box_features.update(mps_feat_dict)
+            if config.scene_context != 'none':
+                # The query frame's own scene context, computed as on the gallery path.
+                box_features['cxt_scene'] = scene_context_rows(self.roi_heads.cxt_scene_extractor(features['feat_res3']), boxes)
             embeddings = self.roi_heads.embedding_head(box_features)
             return embeddings.split(1, 0)
         else:
@@ -164,12 +175,29 @@ class GLCNet(nn.Module):
             )
             return detections
 
+    def backbone_on_each_image(self, images):
+        """Backbone features of a batch without running the backbone on the batch padding: each image runs alone at its own size
+        padded to size_divisible (its test-time batch-1 input) and its maps go top-left on a zero canvas of the batch's map size."""
+        d, stride = self.transform.size_divisible, round(1 / config.roi_pool_spatial_scale)
+        n, _, height, width = images.tensors.shape
+        features = OrderedDict()
+        for i, (h, w) in enumerate(images.image_sizes):
+            own = self.backbone(images.tensors[i:i + 1, :, :math.ceil(h / d) * d, :math.ceil(w / d) * d].contiguous())
+            for name, f in own.items():
+                if name not in features:
+                    features[name] = f.new_zeros((n, f.shape[1], height // stride, width // stride))
+                features[name][i, :, :f.shape[2], :f.shape[3]] = f[0]
+        return features
+
     def forward(self, images, targets=None, query_img_as_gallery=False):
         if not self.training:
             return self.inference(images, targets, query_img_as_gallery)
 
         images, targets = self.transform(images, targets)
-        features = self.backbone(images.tensors)
+        if config.frozen_trunk_runs_on_each_image_without_batch_padding:
+            features = self.backbone_on_each_image(images)
+        else:
+            features = self.backbone(images.tensors)
         proposals, proposal_losses = self.rpn(images, features, targets)
         _, detector_losses = self.roi_heads(features, proposals, images.image_sizes, targets)
 
@@ -180,22 +208,36 @@ class GLCNet(nn.Module):
         losses = {}
         losses.update(detector_losses)
         losses.update(proposal_losses)
+        return weigh_losses(losses)
 
-        # apply loss weights - keep ALL losses in float32 for numerical stability
-        # DO NOT convert back to bf16, as this causes gradient quantization
-        losses["loss_rpn_reg"] = losses["loss_rpn_reg"].float() * self.lw_rpn_reg
-        losses["loss_rpn_cls"] = losses["loss_rpn_cls"].float() * self.lw_rpn_cls
-        losses["loss_proposal_reg"] = losses["loss_proposal_reg"].float() * self.lw_proposal_reg
-        losses["loss_proposal_cls"] = losses["loss_proposal_cls"].float() * self.lw_proposal_cls
-        losses["loss_box_reg"] = losses["loss_box_reg"].float() * self.lw_box_reg
-        losses["loss_box_reid"] = losses["loss_box_reid"].float() * self.lw_box_reid
-        if config.oim_xbm_multi_pos:
-            losses["loss_box_reid_xbm"] = losses["loss_box_reid_xbm"].float() * self.lw_box_reid_xbm
-        if config.xbm_lambda_ap:
-            losses["loss_box_reid_xbm_lambda_ap"] = losses["loss_box_reid_xbm_lambda_ap"].float() * self.lw_box_reid_xbm
-        if config.xbm_scene_cluster_profile_kd_weight > 0:
-            losses["loss_box_reid_profile_kd"] = losses["loss_box_reid_profile_kd"].float() * config.xbm_scene_cluster_profile_kd_weight
-        return losses
+    def use_bf16_weights_for_inference(self):
+        """bf16 weights and inputs in the compute-heavy networks, float32 out of them; BatchNorm and the DINOv3 RoPE periods stay
+        float32 (configs/misc.py inference_with_bf16_weights_without_autocast). Irreversible: inference only, never train after it."""
+        modules = [self.backbone, self.rpn.head, *self.roi_heads.embedding_head.projectors.values()]
+        modules += [m for m in self.modules() if isinstance(m, (DinoBlockHead, ContextExtractorPlain))]
+        modules += [m.res4_conv for m in self.modules() if isinstance(m, DinoRes4Head)]
+        for module in modules:
+            for m in module.modules():
+                if isinstance(m, (nn.modules.batchnorm._BatchNorm, RotaryEmbeddingDinoV3)):
+                    continue
+                for p in m.parameters(recurse=False):
+                    p.data = p.data.to(torch.bfloat16)
+                for name, b in m.named_buffers(recurse=False):
+                    if b.is_floating_point():
+                        m._buffers[name] = b.to(torch.bfloat16)
+            module.register_forward_pre_hook(lambda m, args: cast_floats(args, torch.bfloat16))
+            module.register_forward_hook(lambda m, args, out: cast_floats(out, torch.float32))
+
+
+def cast_floats(x, dtype):
+    """x with every floating-point tensor in it (nested lists / tuples / dicts) cast to dtype."""
+    if torch.is_tensor(x):
+        return x.to(dtype) if x.is_floating_point() else x
+    if isinstance(x, dict):
+        return type(x)((k, cast_floats(v, dtype)) for k, v in x.items())
+    if isinstance(x, (list, tuple)):
+        return type(x)(cast_floats(v, dtype) for v in x)
+    return x
 
 
 def companion_monomials(rank, d):
@@ -233,18 +275,13 @@ class SeqRoIHeads(RoIHeads):
             in_channels=in_channels,
             dim=config.nae_dims,
         )
-        self.reid_loss = OIMLoss(self.embedding_head.dim_total, num_pids, num_cq_size, oim_momentum, oim_scalar)
-        if config.oim_xbm_multi_pos:
-            if config.xbm_scene_cluster_profile_kd_weight > 0:
-                xbm_cls = XBMSceneProfileLambdaAPLoss if config.xbm_lambda_ap else XBMSceneProfileLoss
-            else:
-                xbm_cls = XBMLambdaAPLoss if config.xbm_lambda_ap else XBMMultiPosLoss
-            self.xbm_loss = xbm_cls(self.embedding_head.dim_total, num_pids, config.xbm_size, oim_scalar, self.reid_loss.lut.dtype)
+        if config.oim_enabled:
+            self.reid_loss = OIMLoss(self.embedding_head.dim_total, num_pids, num_cq_size, oim_momentum, oim_scalar)
+        if config.xbm_enabled:
+            self.xbm_loss = XBMLoss(self.embedding_head.dim_total, num_pids, config.xbm_size, oim_scalar, memory_dtype())
         if config.xbm_exact_memory:
             self.exact_stats = [0, 0, 0]  # labeled GT boxes, labeled exact / loose stage-2 rows; reset by describe_companion()
         if config.companion_enabled:
-            # gamma = softplus(logit - bias): weight decay pulls each logit to 0, i.e. back to the initial gamma (0.160).
-            self.companion_logits = nn.ParameterList([nn.Parameter(torch.zeros(())) for _ in config.companion_segments])
             # R stays all-zero until the first epoch-end LUT-PCA refresh, so every segment is exactly zero in epoch 1.
             self.register_buffer("companion_basis", torch.zeros(config.companion_rank, self.embedding_head.dim_total))
             idx, coef = companion_monomials(config.companion_rank, config.companion_degree)
@@ -254,20 +291,8 @@ class SeqRoIHeads(RoIHeads):
         self.reid_head = reid_head
         # rename the method inherited from parent class
         self.postprocess_proposals = self.postprocess_detections
-        if config.occl_feat_erase:
-            # A CPU generator of its own: the erase draws leave the global streams (sampling, data order) untouched.
-            self.occl_gen = torch.Generator().manual_seed(config.seed + 100003)
-            self.occl_stats = dict(steps=0, erased=0, erased_tokens=0)
         if config.mps_roi_sampling != 'bilinear':
             self.token_stats = dict(nearest=0, distinct=0)  # training-time pools; reset by describe_token_sampling()
-        if config.scene_clusters_enabled:
-            # Written once by train.py's prescan, saved with the weights; training frames per cluster since the last epoch line.
-            self.register_buffer("scene_centroids", torch.zeros(config.scene_cluster_k, config.bb_out_channels[0]))
-            self.register_buffer("scene_cluster_frames", torch.zeros(config.scene_cluster_k, dtype=torch.long), persistent=False)
-
-    def scene_cluster_ids(self, features, image_shapes):
-        """(B,) nearest scene centroid of each frame (training only; the profile KD keys the xbm entries with it)."""
-        return nearest_cluster(frame_scene_codes(features['feat_res3'], image_shapes), self.scene_centroids)
 
     def forward(self, features, proposals, image_shapes, targets=None, query_img_as_gallery=False):
         """
@@ -292,7 +317,7 @@ class SeqRoIHeads(RoIHeads):
         if self.training:
             boxes = self.get_boxes(proposal_regs, proposals, image_shapes)
             boxes = [boxes_per_image.detach() for boxes_per_image in boxes]
-            boxes, box_matched_idxs, box_pid_labels, box_reg_targets = self.select_training_samples(boxes, targets)
+            boxes, _, box_pid_labels, box_reg_targets = self.select_training_samples(boxes, targets)
             num_box_samples = sum(len(b) for b in boxes)
             if config.s2_pos_only:
                 # Background boxes carry no stage-2 loss term (loss_box_reg sums over positives): drop them before the heads.
@@ -300,8 +325,6 @@ class SeqRoIHeads(RoIHeads):
                 boxes = [b[k] for b, k in zip(boxes, keep)]
                 box_pid_labels = [y[k] for y, k in zip(box_pid_labels, keep)]
                 box_reg_targets = [t[k] for t, k in zip(box_reg_targets, keep)]
-                if config.companion_enabled:
-                    box_matched_idxs = [m[k] for m, k in zip(box_matched_idxs, keep)]
         else:
             # invoke the postprocess method inherited from parent class to process proposals
             boxes, scores, _ = self.postprocess_proposals(
@@ -320,14 +343,8 @@ class SeqRoIHeads(RoIHeads):
             # --------------------- Baseline head -------------------- #
             # Basic forward process.
             box_features = self.roi_pool(features, boxes, image_shapes)
-            mps_features = self.mps_input(features, boxes, box_features) if config.multi_part_matching else box_features
-            if self.training and config.occl_feat_erase:
-                if mps_features is box_features:
-                    box_features = mps_features = self.occl_erase(box_features, torch.cat(box_pid_labels))
-                else:
-                    # One draw of boxes and rectangles, applied to both grids (each filled with its own mean).
-                    box_features, mps_features = self.occl_erase(box_features, torch.cat(box_pid_labels), mps_features)
             if config.multi_part_matching:
+                mps_features = self.mps_input(features, boxes, box_features)
                 # mps_features: (num_boxes, res3_channels, roi_pool_output_size, roi_pool_output_size)
                 if self.training and config.gradient_checkpointing:
                     mps_feat_dict = checkpoint(self.mps, mps_features, use_reentrant=False)
@@ -340,9 +357,16 @@ class SeqRoIHeads(RoIHeads):
             if config.multi_part_matching:
                 box_features.update(mps_feat_dict)
             box_regs = self.box_predictor(box_features[config.roi_head_box_feat[2]])
+            if config.scene_context != 'none':
+                # One scene context per frame from the whole (padded) feat_res3 map, repeated for the frame's boxes.
+                if self.training and config.gradient_checkpointing:
+                    scene = checkpoint(self.cxt_scene_extractor, features['feat_res3'], use_reentrant=False)
+                else:
+                    scene = self.cxt_scene_extractor(features['feat_res3'])
+                box_features['cxt_scene'] = scene_context_rows(scene, boxes)
             if not self.training and query_img_as_gallery:
-                # CBGM and the companion query route: When regarding the query image as gallery, GT boxes may be excluded from detected boxes. To avoid this, we compulsorily include GT in the detection results.
-                # Additionally, CWS should be disabled as the confidences of these people in query image are 1.
+                # CBGM and the companion query route: the query image is searched as a gallery image, so its GT box is
+                # forced into the detections; CWS is off, as these people's confidences are 1.
                 cws = False
                 gt_boxes = [targets[0]["boxes"]]
                 gt_box_features = self.roi_pool(features, gt_boxes, image_shapes)
@@ -351,15 +375,15 @@ class SeqRoIHeads(RoIHeads):
                 gt_box_features = self.reid_head(gt_box_features)
                 if config.multi_part_matching:
                     gt_box_features.update(mps_feat_dict)
+                if config.scene_context != 'none':
+                    gt_box_features['cxt_scene'] = scene_context_rows(scene, gt_boxes)
                 embeddings = self.embedding_head(gt_box_features)
                 gt_det = {"boxes": targets[0]["boxes"], "embeddings": embeddings}
 
             box_embeddings = self.embedding_head(box_features)
         else:
-            # 0 detections. The 0-detection fallback (after postprocess_proposals) fills boxes from
-            # targets whenever targets is provided, so this branch is reached only by a pure gallery
-            # image (targets is None) with no person detected -> return an empty result.
-            # (eval-only; training keeps >= 1 stage-2 box per image: fixed-size sampling, or with s2_pos_only its GT boxes as positives.)
+            # Eval only, a gallery image (targets None) with nobody detected: an empty result. With targets the fallback
+            # above fills the boxes; training keeps >= 1 stage-2 box per image (its GT boxes are positives).
             assert not self.training
             device = boxes[0].device
             return [dict(boxes=torch.zeros(0, 4, device=device), labels=torch.zeros(0, device=device),
@@ -381,38 +405,21 @@ class SeqRoIHeads(RoIHeads):
                 box_reg_targets,
                 num_box_samples,
             )
-            if config.oim_xbm_multi_pos:
+            if config.xbm_enabled:
                 box_frame_ids = torch.cat([t["frame_id"].expand(len(y)) for t, y in zip(targets, box_pid_labels)])
-            if config.companion_enabled:
-                companions = self.companion_train(box_embeddings, box_matched_idxs, box_pid_labels, targets)
-                loss_box_reid = self.reid_loss(box_embeddings, box_pid_labels, companions, self.companion_gammas())
-            else:
-                loss_box_reid = self.reid_loss(box_embeddings, box_pid_labels)
-            losses.update(loss_box_reid=loss_box_reid)
+            if config.oim_enabled:
+                losses.update(self.reid_loss(box_embeddings, box_pid_labels))
             box_exact = None
             if config.xbm_exact_memory:
                 # Exact rows = the GT boxes select_training_samples appends to the stage-2 candidates (bitwise copies of targets).
                 box_exact = torch.cat([(b[:, None] == t["boxes"].to(b.dtype)[None]).all(2).any(1) for b, t in zip(boxes, targets)])
-                labeled = (torch.cat(box_pid_labels) > 0) & (torch.cat(box_pid_labels) <= self.reid_loss.num_pids)
-                self.exact_stats[0] += int(sum(((t["labels"] > 0) & (t["labels"] <= self.reid_loss.num_pids)).sum() for t in targets))
+                labeled = (torch.cat(box_pid_labels) > 0) & (torch.cat(box_pid_labels) <= self.xbm_loss.num_pids)
+                self.exact_stats[0] += int(sum(((t["labels"] > 0) & (t["labels"] <= self.xbm_loss.num_pids)).sum() for t in targets))
                 self.exact_stats[1] += int((labeled & box_exact).sum())
                 self.exact_stats[2] += int((labeled & ~box_exact).sum())
-            if config.oim_xbm_multi_pos:
-                # Own embedding only: the companion segments enter OIM as separate terms and are appended at test time.
-                if config.xbm_scene_cluster_profile_kd_weight > 0:
-                    frame_clusters = self.scene_cluster_ids(features, image_shapes)
-                    self.scene_cluster_frames += torch.bincount(frame_clusters, minlength=config.scene_cluster_k)
-                    box_clusters = torch.cat([c.expand(len(y)) for c, y in zip(frame_clusters, box_pid_labels)])
-                    loss_xbm, kd_terms = self.xbm_loss(box_embeddings, box_pid_labels, box_frame_ids, box_clusters, self.reid_loss.lut,
-                                                       box_exact)
-                    losses.update(loss_box_reid_xbm=loss_xbm, **kd_terms)
-                elif config.xbm_lambda_ap:
-                    loss_xbm, loss_lambda_ap = self.xbm_loss(box_embeddings, box_pid_labels, box_frame_ids, box_exact)
-                    losses.update(loss_box_reid_xbm=loss_xbm, loss_box_reid_xbm_lambda_ap=loss_lambda_ap)
-                else:
-                    losses.update(loss_box_reid_xbm=self.xbm_loss(box_embeddings, box_pid_labels, box_frame_ids, box_exact))
-            # the return value of cross_entropy() in pytorch was changed from `0.0 to nan` when target.numel() == 0.
-            # reference: https://github.com/pytorch/pytorch/issues/50224
+            if config.xbm_enabled:
+                # Own embedding only, after OIM: the companion segments are appended at test time.
+                losses.update(self.xbm_loss(box_embeddings, box_pid_labels, box_frame_ids, box_exact))
         else:
             # The IoUs of these boxes are higher than that of proposals,
             # so a higher NMS threshold is needed
@@ -438,10 +445,6 @@ class SeqRoIHeads(RoIHeads):
                 )
         return result, losses
 
-    def companion_gammas(self):
-        """One gamma per companion segment, in config.companion_segments order."""
-        return [F.softplus(logit - config.companion_gamma_bias) for logit in self.companion_logits]
-
     def companion_phi(self, a):
         """Degree-d map of the projected rows: sqrt(d! / prod(mult!)) * prod of a over each sorted index multiset, so
         <phi(a), phi(b)> == (a . b) ** d (d = config.companion_degree)."""
@@ -455,130 +458,56 @@ class SeqRoIHeads(RoIHeads):
         return self.reid_loss.lut.float().mean(0)
 
     def companion_near(self, boxes_self, boxes_other):
-        """(n, m) near mask: the companion's centre within companion_near_dx_over_h own-box heights horizontally and
-        its height within companion_near_log_h_ratio in log ratio."""
+        """(n, m) near weights from x = horizontal centre offset / own-box height and r = |log height ratio| (a, b = the
+        companion_near_dx_over_h / _log_h_ratio scales): 'hard_threshold' = 1[x < a and r < b]; 'exponential_decay' = 2**(-x/a) * 2**(-r/b)."""
         boxes_self, boxes_other = boxes_self.float(), boxes_other.float()
         h_self = (boxes_self[:, 3] - boxes_self[:, 1]).unsqueeze(1)
         dx = ((boxes_other[:, 0] + boxes_other[:, 2]) * 0.5 - (boxes_self[:, 0] + boxes_self[:, 2]).unsqueeze(1) * 0.5).abs()
         log_ratio = ((boxes_other[:, 3] - boxes_other[:, 1]).log() - h_self.log()).abs()
-        return (dx / h_self < config.companion_near_dx_over_h) & (log_ratio < config.companion_near_log_h_ratio)
-
-    def companion_train(self, embeddings, matched_idxs, pid_labels, targets):
-        """Training companion segments (fp32): per image, phi of every sampled GT person's mean positive-box embedding
-        (minus mu) in the basis, summed over the OTHER persons ('all') or the near ones ('near'), L2-normalised; zero for
-        background / no companion. GT companions carry weight 1."""
-        mu = self.companion_mu()
-        out = [[] for _ in config.companion_segments]
-        with torch.autocast(device_type=embeddings.device.type, enabled=False):
-            for e, m, y, t in zip(embeddings.float().split([len(y) for y in pid_labels]), matched_idxs, pid_labels, targets):
-                fg = y > 0
-                a = F.one_hot(m, len(t["boxes"])).float() * fg.float().unsqueeze(1)    # (n, G): positive row -> its GT
-                cnt = a.sum(0)
-                d = (a.t() @ e / cnt.clamp(min=1).unsqueeze(1) - mu) * (cnt > 0).float().unsqueeze(1)
-                p = self.companion_phi(d @ self.companion_basis.t())    # (G, segment_len); phi of an absent GT is 0
-                for name, rows in zip(config.companion_segments, out):
-                    if name == 'all':
-                        c, has = p.sum(0, keepdim=True) - p[m], fg & ((cnt > 0).sum() > 1)
-                    else:
-                        near = self.companion_near(t["boxes"], t["boxes"]) & (cnt > 0).unsqueeze(0)
-                        near.fill_diagonal_(False)
-                        c, has = near[m].float() @ p, fg & near[m].any(1)
-                    rows.append(torch.where(has.unsqueeze(1), F.normalize(c, dim=1), torch.zeros_like(c)))
-        return [torch.cat(rows) for rows in out]
+        if config.companion_near_weighting == 'exponential_decay':
+            return torch.exp2(-(dx / h_self) / config.companion_near_dx_over_h) * torch.exp2(-log_ratio / config.companion_near_log_h_ratio)
+        return ((dx / h_self < config.companion_near_dx_over_h) & (log_ratio < config.companion_near_log_h_ratio)).float()
 
     def companion_infer(self, embeddings, boxes, scores):
-        """Test-time companion segments of one image, each times sqrt(its gamma): phi of the image's other final
-        detections (IoU < the RoI foreground threshold; 'near' adds the near mask), score-weighted, L2-normalised; zero
-        when none qualifies."""
+        """Test-time companion segments of one image, each times sqrt(companion_gamma): phi of the image's other final
+        detections (IoU < the RoI foreground threshold; 'near' weights them by companion_near), score-weighted, L2-normalised;
+        zero when none qualifies."""
         mu = self.companion_mu()
-        other = box_ops.box_iou(boxes.float(), boxes.float()) < config.roi_head_pos_thresh_train
-        masks = [other if name == 'all' else other & self.companion_near(boxes, boxes) for name in config.companion_segments]
+        other = (box_ops.box_iou(boxes.float(), boxes.float()) < config.roi_head_pos_thresh_train).float()
+        weights = [other if name == 'all' else other * self.companion_near(boxes, boxes) for name in config.companion_segments]
         with torch.autocast(device_type=embeddings.device.type, enabled=False):
             # Cubing the projection needs fp32: an active bf16 autocast would re-intercept these matmuls.
             p = self.companion_phi((embeddings.float() - mu) @ self.companion_basis.t())
             out = []
-            for mask, gamma in zip(masks, self.companion_gammas()):
-                c = (mask.float() * scores.float().unsqueeze(0)) @ p
-                c = torch.where(mask.any(1, keepdim=True), F.normalize(c, dim=1), torch.zeros_like(c))
-                out.append(c * gamma.sqrt())
+            for w in weights:
+                c = (w * scores.float().unsqueeze(0)) @ p
+                c = torch.where((w > 0).any(1, keepdim=True), F.normalize(c, dim=1), torch.zeros_like(c))
+                out.append(c * math.sqrt(config.companion_gamma))
             return torch.cat(out, dim=1)
 
     @torch.no_grad()
     def refresh_companion_basis(self):
-        """Epoch-end LUT-PCA refresh: R = the top right singular vectors of the mean-removed LUT, Procrustes-rotated onto
-        the previous R (kernel values only see R's row space; epoch 1 also rotates onto the all-zero R)."""
-        lut = self.reid_loss.lut.float()
+        """Epoch-end LUT-PCA refresh: R = the top right singular vectors of the mean-removed LUT (kernel values only see R's
+        row space); with companion_ignores_scene_context_segment, of the LUT with scene_context_columns zeroed, R zero there."""
+        keep = torch.ones_like(self.companion_basis[0])
+        if config.companion_ignores_scene_context_segment:
+            keep[config.scene_context_columns[0]:config.scene_context_columns[1]] = 0
+        lut = self.reid_loss.lut.float() * keep
         basis = torch.linalg.svd(lut - lut.mean(0), full_matrices=False)[2][: config.companion_rank]
-        u, _, vh = torch.linalg.svd(self.companion_basis @ basis.t())
-        self.companion_basis.copy_((u @ vh) @ basis)
+        self.companion_basis.copy_(basis * keep)  # CUDA's SVD leaves ~1e-8 on the zeroed columns
 
     def describe_companion(self):
-        """One training.log line per epoch: per segment gamma, written companion-memory rows and their mean norm; with
-        xbm_exact_memory on, also the exact / loose stage-2 row counts since the last call (they restart) and the filled xbm slots."""
-        parts = []
-        for i, (name, gamma) in enumerate(zip(config.companion_segments, self.companion_gammas())):
-            n = self.reid_loss.lut_z[i].norm(dim=1)
-            rows = int((n > 0).sum())
-            parts.append(f'{name}: gamma={gamma.item():.5f} lut_z_rows={rows} lut_z_mean_norm={n.sum().item() / max(rows, 1):.4f}')
-        text = f'companion: {" | ".join(parts)} basis_norm={self.companion_basis.norm().item():.4f}'
+        """One training.log line per epoch: the companion basis norm; with xbm_exact_memory on, also the exact / loose stage-2
+        row counts since the last call (they restart) and the filled xbm slots. Several processes: the line says whose they are."""
+        several = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        text = f'companion: basis_norm={self.companion_basis.norm().item():.4f}'
         if config.xbm_exact_memory:
             text += f' | exact_rows={self.exact_stats[1]}/{self.exact_stats[0]} labeled GT, loose_rows={self.exact_stats[2]}'
+            text += ' (process 0 only)' if several else ''
             text += f' | xbm_exact_memory: mem_rows={int((self.xbm_loss.pids >= 0).sum())}'
+            text += ' (all processes)' if several else ''
             self.exact_stats = [0, 0, 0]
         return text
-
-    def describe_scene_clusters(self):
-        """training.log line per epoch: the profile KD stats and the training frames per scene cluster since the last call (they restart)."""
-        text = f'{self.xbm_loss.describe_kd()}, frames_per_cluster={self.scene_cluster_frames.tolist()}'
-        self.scene_cluster_frames.zero_()
-        return text
-
-    def occl_pick(self, labels):
-        """Host rows of this step's picked labelled boxes (a share config.occl_box_frac)."""
-        self.occl_stats['steps'] += 1
-        lab = labels.cpu()
-        rows = ((lab >= 1) & (lab <= config.lut_size)).nonzero().flatten()
-        return rows[torch.rand(rows.numel(), generator=self.occl_gen) < config.occl_box_frac]
-
-    def occl_erase(self, x, labels, y=None):
-        """Copy of the RoI maps x (N, C, H, W) where each picked box's random token rectangle holds the mean of its other tokens;
-        with y (another grid of the same boxes, same shape) returns (x, y), y erased on the same rectangles with its own means."""
-        assert y is None or y.shape == x.shape, (x.shape, None if y is None else y.shape)
-        rows = self.occl_pick(labels)
-        n, (gh, gw), g = rows.numel(), x.shape[-2:], self.occl_gen
-        if n == 0:
-            return x if y is None else (x, y)
-        area = torch.empty(n).uniform_(*config.occl_erase_area, generator=g) * (gh * gw)
-        log_r = math.log(config.occl_erase_max_aspect)
-        aspect = torch.empty(n).uniform_(-log_r, log_r, generator=g).exp()
-        h = (area * aspect).sqrt().round().clamp(1, gh).long()
-        w = (area / aspect).sqrt().round().clamp(1, gw).long()
-        y0 = (torch.rand(n, generator=g) * (gh - h + 1)).long()
-        x0 = (torch.rand(n, generator=g) * (gw - w + 1)).long()
-        ys, xs = torch.arange(gh).view(1, gh, 1), torch.arange(gw).view(1, 1, gw)
-        hide = ((ys >= y0.view(-1, 1, 1)) & (ys < (y0 + h).view(-1, 1, 1)) &
-                (xs >= x0.view(-1, 1, 1)) & (xs < (x0 + w).view(-1, 1, 1))).unsqueeze(1).to(x.device)
-        rows = rows.to(x.device)
-        out = [self.occl_fill(m, rows, hide) for m in ([x] if y is None else [x, y])]
-        self.occl_stats['erased'] += n
-        self.occl_stats['erased_tokens'] += int((h * w).sum())
-        return out[0] if y is None else tuple(out)
-
-    @staticmethod
-    def occl_fill(x, rows, hide):
-        sub = x[rows]
-        keep = (~hide).float()
-        fill = (sub.float() * keep).sum((2, 3), keepdim=True) / keep.sum((2, 3), keepdim=True)
-        x = x.clone()
-        x[rows] = torch.where(hide, fill.to(x.dtype), sub)
-        return x
-
-    def describe_occlusion(self):
-        """training.log line with the erase counts since the last call; the counters restart."""
-        s = self.occl_stats
-        self.occl_stats = dict.fromkeys(s, 0)
-        return (f"occlusion: steps {s['steps']} | erased boxes {s['erased']}, erased tokens {s['erased_tokens']} "
-                f"(grid {config.roi_pool_output_size ** 2})")
 
     def mps_input(self, features, boxes, box_features):
         """MPM head input for `boxes`: the stage-2 grid box_features, or with mps_roi_sampling nearest_token the nearest tokens."""
@@ -667,7 +596,7 @@ class SeqRoIHeads(RoIHeads):
         # keep the person column of the two-class decode
         pred_boxes = self.box_coder.decode(box_regression, proposals)[:, 1]
 
-        # Fist Classification Score (FCS) — concat per-image scores to align with the full
+        # First Classification Score (FCS) — concat per-image scores to align with the full
         # embeddings/pred_boxes batch (equivalent to fcs[0] when batch_size_test == 1).
         pred_scores = torch.cat(fcs)
         if cws and not config.companion_enabled:    # companion: CWS moves after the companion segments below

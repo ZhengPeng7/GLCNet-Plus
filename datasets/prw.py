@@ -1,5 +1,4 @@
 import os.path as osp
-import re
 
 import numpy as np
 from scipy.io import loadmat
@@ -13,10 +12,6 @@ class PRW(BaseDataset):
         self.name = "PRW"
         self.img_prefix = osp.join(root, "frames")
         super(PRW, self).__init__(root, transforms, split)
-
-    def _get_cam_id(self, img_name):
-        match = re.search(r"c\d+", img_name).group().replace("c", "")
-        return int(match)
 
     def _load_queries(self):
         query_info = osp.join(self.root, "query_info.txt")
@@ -42,7 +37,6 @@ class PRW(BaseDataset):
                     "img_path": osp.join(self.img_prefix, img_name),
                     "boxes": roi[np.newaxis, :],
                     "pids": np.array([pid]),
-                    "cam_id": self._get_cam_id(img_name),
                 }
             )
         return queries
@@ -77,9 +71,8 @@ class PRW(BaseDataset):
             rois = anno[box_key][:, 1:]
             ids = anno[box_key][:, 0]
 
-            # Convert xywh -> xyxy first, then clip: clipping x/y before the conversion would
-            # shift the far edge by the clipped amount instead of cropping the box (query path
-            # in _load_queries already converts first).
+            # Convert xywh -> xyxy before clipping: clipping x / y first would shift the far edge by the clipped amount
+            # instead of cropping the box (_load_queries converts first too).
             rois[:, 2:] += rois[:, :2]
             rois = np.clip(rois, 0, None)
             ids[ids == -2] = config.unlabeled_pid  # unlabeled people
@@ -89,16 +82,12 @@ class PRW(BaseDataset):
                     "img_path": osp.join(self.img_prefix, img_name),
                     "boxes": rois.astype(np.int32),
                     "pids": ids.astype(np.int32),
-                    "cam_id": self._get_cam_id(img_name),
                 }
             )
 
         if self.split == "train":
-            # Dense remap of the raw labeled ids {1..478, 480..483, 932} (483 identities; 479 is
-            # query-side only) to contiguous 1..483 so every labeled identity fits the OIM LUT.
-            # Raw ids 483/932 would overflow lut_size and be trained against rotating CQ slots;
-            # missing 479 would leave a permanently-zero LUT row. Gallery/query keep raw ids —
-            # evaluation matches query pid against gallery pid and never touches the LUT.
+            # Densely remap the raw labeled train ids {1..478, 480..483, 932} (483 identities) to 1..483, one OIM LUT row each;
+            # gallery / query keep raw ids, as evaluation only compares query and gallery pids.
             labeled = sorted({int(p) for anno in annotations for p in anno["pids"] if p != config.unlabeled_pid})
             pid_map = {raw: new for new, raw in enumerate(labeled, start=1)}
             pid_map[config.unlabeled_pid] = config.unlabeled_pid

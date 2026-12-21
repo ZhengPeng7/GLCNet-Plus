@@ -5,11 +5,13 @@ class ConfigTrain:
         self.mixed_precision = ['bf16', 'fp16', 'no'][0]
         self.torch_compile = False  # torch.compile the training model; eval and saved weights use the eager module
 
-        # Learning rate settings. lr scales with the PER-PROCESS batch only; multi-GPU keeps it
-        # unchanged (SeqNet-lineage convention) — scale by world size manually if linear scaling
-        # with the effective batch is desired.
+        # Training processes, one per GPU: scripts/train.sh refuses a GPU list of another length,
+        # train.py fails unless exactly this many were started.
+        self.train_num_processes = 1
+
+        # Learning rate settings. lr scales linearly with the per-process batch_size_train; the number of training processes does not change it.
         self.lr = 3e-3 * (base.batch_size_train / 3)
-        self.clip_gradients = 10.0
+        self.clip_gradients_global_norm = 200.0  # max global L2 norm of all gradients; 0 = no clipping
 
         # Warmup settings
         self.warmup_enabled = True

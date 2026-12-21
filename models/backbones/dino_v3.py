@@ -3,11 +3,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-DINO_V3_TIMM_NAMES = {'dino_v3_b': 'vit_base_patch16_dinov3.lvd1689m', 'dino_v3_l': 'vit_large_patch16_dinov3.lvd1689m'}
 
-
-def _create_dino_v3(model_name, out_indices):
-    # out_indices is required: configs/model.py is the single source of the stage layout.
+def create_dino_v3(model_name, out_indices):
+    # Both required: configs/model.py is the single source of the size table and the stage layout.
     return timm.create_model(
         model_name=model_name,
         features_only=True,
@@ -16,16 +14,9 @@ def _create_dino_v3(model_name, out_indices):
     )
 
 
-def dino_v3_b(out_indices):
-    return _create_dino_v3(DINO_V3_TIMM_NAMES['dino_v3_b'], out_indices=out_indices)
-
-def dino_v3_l(out_indices):
-    return _create_dino_v3(DINO_V3_TIMM_NAMES['dino_v3_l'], out_indices=out_indices)
-
-
-def create_dino_v3_trunk(bb, weights_path):
+def create_dino_v3_trunk(model_name, weights_path):
     """The full pretrained trunk (all blocks, rope, cls / register tokens) for heads that continue it on RoI tokens."""
-    trunk = timm.create_model(DINO_V3_TIMM_NAMES[bb], pretrained=False)
+    trunk = timm.create_model(model_name, pretrained=False)
     state = torch.load(weights_path, map_location='cpu', weights_only=True)
     # The weight file was saved from the features_only wrapper: 'model.' prefix, no final norm.
     result = trunk.load_state_dict({k[len('model.'):]: v for k, v in state.items()}, strict=False)
@@ -47,9 +38,12 @@ class LoRALinear(nn.Module):
 
 
 def add_trunk_lora(blocks, last_n_blocks, rank, seed):
-    """Wrap qkv / proj / fc1 / fc2 of the last last_n_blocks trunk blocks in LoRALinear; drawn on its own generator (global RNG untouched)."""
+    """Wrap every Linear of the attention and the MLP (qkv / proj / fc1 / fc2; fc1_g / fc1_x instead of fc1 in SwiGLU sizes) of the
+    last last_n_blocks trunk blocks in LoRALinear, in module order; drawn on its own generator (global RNG untouched)."""
     assert 1 <= last_n_blocks <= len(blocks), f'trunk_lora_last_n_blocks {last_n_blocks} not in [1, {len(blocks)}]'
     generator = torch.Generator().manual_seed(seed + 200003)
     for block in list(blocks)[len(blocks) - last_n_blocks:]:
-        for parent, name in ((block.attn, 'qkv'), (block.attn, 'proj'), (block.mlp, 'fc1'), (block.mlp, 'fc2')):
-            setattr(parent, name, LoRALinear(getattr(parent, name), rank, generator))
+        for parent in (block.attn, block.mlp):
+            for name, child in list(parent.named_children()):
+                if isinstance(child, nn.Linear):
+                    setattr(parent, name, LoRALinear(child, rank, generator))

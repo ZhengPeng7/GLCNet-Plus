@@ -1,4 +1,4 @@
-# Public modules for GLCNet and other models
+# Building blocks of the GLCNet model
 from models.modules.layers import (
     build_norm_layer,
     build_norm_layer_1d,

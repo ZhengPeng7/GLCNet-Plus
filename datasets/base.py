@@ -24,7 +24,6 @@ class BaseDataset:
             img_path (str): image path
             boxes (np.array[N, 4]): ground-truth boxes in (x1, y1, x2, y2) format
             pids (np.array[N]): person IDs corresponding to these boxes
-            cam_id (int): camera ID (only for PRW dataset)
         """
         raise NotImplementedError
 
@@ -34,7 +33,7 @@ class BaseDataset:
         boxes = torch.as_tensor(anno["boxes"], dtype=torch.float32)
         labels = torch.as_tensor(anno["pids"], dtype=torch.int64)
         target = {"img_name": anno["img_name"], "boxes": boxes, "labels": labels}
-        if config.oim_xbm_multi_pos and self.split == "train":
+        if config.xbm_enabled and self.split == "train":
             target["frame_id"] = torch.as_tensor(index, dtype=torch.int64)  # one id per training image (= frame)
         if self.transforms is not None:
             img, target = self.transforms(img, target)
