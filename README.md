@@ -190,9 +190,9 @@ The checkpoints of the models below, each with its evaluation records and traini
 | Backbone | [DINOv3-L](https://github.com/facebookresearch/dinov3) | [DINOv3-S+](https://github.com/facebookresearch/dinov3) |
 | Parameters, frozen backbone included | 254M | **26M** |
 | Inference time per [PRW](https://github.com/liangzheng06/PRW-baseline) frame | 36.9 ms | **12.6 ms** |
-| [PRW](https://github.com/liangzheng06/PRW-baseline): mAP / top-1 | **76.1** / **94.7** | 67.6 / 93.9 |
-| [CUHK-SYSU](https://github.com/ShuangLI59/person_search): mAP / top-1 | **98.6** / **98.8** | 97.2 / 97.7 |
-| [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS) (N = 10): mAP / top-1 | **61.4** / **93.1** | 54.6 / 90.9 |
+| [PRW](https://github.com/liangzheng06/PRW-baseline): mAP / top-1 | **76.1** / **94.7** | 67.7 / 94.0 |
+| [CUHK-SYSU](https://github.com/ShuangLI59/person_search): mAP / top-1 | **98.6** / **98.8** | 97.1 / 97.6 |
+| [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS) (N = 10): mAP / top-1 | **61.3** / **92.8** | 54.7 / 91.4 |
 
 Parameters and inference times are those of the paper, measured on an RTX 5090 with batch size 1 and bf16.
 
@@ -210,16 +210,16 @@ Each model is trained on the training split of one benchmark and tested on its t
 | :--- | :---: | :--- | :---: |
 | [GLCNet-Plus-PRW](https://huggingface.co/ZhengPeng7/GLCNet-Plus-PRW) | DINOv3-L | PRW | 76.1&nbsp;/&nbsp;94.7 |
 | [GLCNet-Plus-CUHK-SYSU](https://huggingface.co/ZhengPeng7/GLCNet-Plus-CUHK-SYSU) | DINOv3-L | CUHK-SYSU | 98.6&nbsp;/&nbsp;98.8 |
-| [GLCNet-Plus-MovieNet-PS_N10](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N10) | DINOv3-L | MovieNet-PS, N&nbsp;=&nbsp;10 | 61.4&nbsp;/&nbsp;93.1 |
-| [GLCNet-Plus-MovieNet-PS_N30](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N30) | DINOv3-L | MovieNet-PS, N&nbsp;=&nbsp;30 | 65.2&nbsp;/&nbsp;93.2 |
-| [GLCNet-Plus-MovieNet-PS_N70](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N70) | DINOv3-L | MovieNet-PS, N&nbsp;=&nbsp;70 | 67.0&nbsp;/&nbsp;94.0 |
-| [GLCNet-Plus_lite-PRW](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-PRW) | DINOv3-S+ | PRW | 67.6&nbsp;/&nbsp;93.9 |
-| [GLCNet-Plus_lite-CUHK-SYSU](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-CUHK-SYSU) | DINOv3-S+ | CUHK-SYSU | 97.2&nbsp;/&nbsp;97.7 |
-| [GLCNet-Plus_lite-MovieNet-PS_N10](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-MovieNet-PS_N10) | DINOv3-S+ | MovieNet-PS, N&nbsp;=&nbsp;10 | 54.6&nbsp;/&nbsp;90.9 |
+| [GLCNet-Plus-MovieNet-PS_N10](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N10) | DINOv3-L | MovieNet-PS, N&nbsp;=&nbsp;10 | 61.3&nbsp;/&nbsp;92.8 |
+| [GLCNet-Plus-MovieNet-PS_N30](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N30) | DINOv3-L | MovieNet-PS, N&nbsp;=&nbsp;30 | 65.2&nbsp;/&nbsp;93.1 |
+| [GLCNet-Plus-MovieNet-PS_N70](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N70) | DINOv3-L | MovieNet-PS, N&nbsp;=&nbsp;70 | 67.0&nbsp;/&nbsp;93.5 |
+| [GLCNet-Plus_lite-PRW](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-PRW) | DINOv3-S+ | PRW | 67.7&nbsp;/&nbsp;94.0 |
+| [GLCNet-Plus_lite-CUHK-SYSU](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-CUHK-SYSU) | DINOv3-S+ | CUHK-SYSU | 97.1&nbsp;/&nbsp;97.6 |
+| [GLCNet-Plus_lite-MovieNet-PS_N10](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-MovieNet-PS_N10) | DINOv3-S+ | MovieNet-PS, N&nbsp;=&nbsp;10 | 54.7&nbsp;/&nbsp;91.4 |
 
-+ CUHK-SYSU is tested with galleries of 100 images; with galleries of 500 images, the two CUHK-SYSU models reach 98.0 / 98.3 (DINOv3-L) and 96.1 / 96.8 (DINOv3-S+).
++ CUHK-SYSU is tested with galleries of 100 images; with galleries of 500 images, the two CUHK-SYSU models reach 98.0 / 98.2 (DINOv3-L) and 96.0 / 96.8 (DINOv3-S+).
 + MovieNet-PS has several training splits, with at most N instances per identity; it is tested with galleries of 2,000 images.
-+ The N = 30 model: the evaluation log saved with its weights reads 65.4 / 93.2, recorded with the test-time option `ctx_confirm_only_gating_test = True`; the table gives the same weights evaluated with the default of the code (`False`).
++ The numbers are those of the released weights run by `scripts/eval.sh` in its default inference setting (bf16 weights). The evaluation records saved with the weights were written during training, with float32 weights under bf16 autocast, so they differ by up to 0.5; the record of the N = 30 model was also written with the test-time option `ctx_confirm_only_gating_test = True`, not the default of the code (`False`).
 + The models on Hugging Face hold the tensors of the checkpoints of this repo, unchanged; [Quick Start](#run-a-released-checkpoint-with-this-repo) shows how to write a checkpoint file from one. To load a checkpoint of a lite model with this repo, select its backbone in `configs/model.py`: `dino_v3_s_plus` (the index at the end of the `self.bb = [...]` list).
 
 #### Backbone scaling
