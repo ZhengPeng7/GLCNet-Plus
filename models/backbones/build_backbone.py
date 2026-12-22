@@ -51,10 +51,10 @@ class DinoRes4Head(nn.Module):
 class DinoBlockRoIHead(nn.Module):
     """RoI head continuing the frozen trunk with one pretrained, trainable DINOv3 block on the RoI tokens (DinoBlockHead,
     'input' prefix): feat_res3 = max-pooled input, feat_res4 = max-pooled block output."""
-    def __init__(self):
+    def __init__(self, pretrained):
         super().__init__()
         from models.modules.parts import DinoBlockHead  # parts imports models.backbones: circular at module level
-        self.block = DinoBlockHead(num_blocks=1)
+        self.block = DinoBlockHead(num_blocks=1, pretrained=pretrained)
 
     def forward(self, x):
         x_pooled = F.adaptive_max_pool2d(x, 1)
@@ -62,12 +62,12 @@ class DinoBlockRoIHead(nn.Module):
         return OrderedDict([["feat_res3", x_pooled], ["feat_res4", feat_res4_pooled]])
 
 
-def build_roi_head(head_type, backbone):
+def build_roi_head(head_type, backbone, pretrained):
     """One stage's RoI head on the RoI-pooled feat_res3 of a DINOv3 backbone (stage 1: config.roi_head_stage1; stage 2: res4_conv)."""
     if head_type == 'res4_conv':
         return DinoRes4Head(backbone)
     assert head_type == 'dino_block', f'unknown roi head {head_type}'
-    return DinoBlockRoIHead()
+    return DinoBlockRoIHead(pretrained)
 
 
 _BB_LOAD_MIN_MATCH_FRAC = 0.5  # refuse to "load" a mostly-random backbone
@@ -112,10 +112,11 @@ def load_weights(model, model_name):
     return model
 
 
-def build_backbone(bb_name, pretrained=True):
+def build_backbone(bb_name, pretrained):
     """
     Build backbone and head for GLCNet; config.freeze_bb freezes the whole backbone,
     after which config.trunk_lora_last_n_blocks > 0 adds trainable LoRA updates to the last blocks of the frozen DINOv3 trunk.
+    pretrained: read the DINOv3 weights file (training from scratch); False when a checkpoint loaded afterwards holds every weight.
 
     Returns:
         tuple: (backbone, box_head) where:
@@ -139,5 +140,5 @@ def _build_backbone_and_head(bb_name, pretrained):
         dino_model = load_weights(dino_model, bb_name)
 
     backbone = DinoBackbone(dino_model, config.bb_out_channels)
-    box_head = build_roi_head(config.roi_head_stage1, backbone)
+    box_head = build_roi_head(config.roi_head_stage1, backbone, pretrained)
     return backbone, box_head

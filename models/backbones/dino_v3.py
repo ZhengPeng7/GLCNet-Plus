@@ -15,8 +15,11 @@ def create_dino_v3(model_name, out_indices):
 
 
 def create_dino_v3_trunk(model_name, weights_path):
-    """The full pretrained trunk (all blocks, rope, cls / register tokens) for heads that continue it on RoI tokens."""
+    """The full trunk (all blocks, rope, cls / register tokens) for heads that continue it on RoI tokens; weights_path None
+    leaves it at its initial values, for a model that then loads a checkpoint (which holds every weight)."""
     trunk = timm.create_model(model_name, pretrained=False)
+    if weights_path is None:
+        return trunk
     state = torch.load(weights_path, map_location='cpu', weights_only=True)
     # The weight file was saved from the features_only wrapper: 'model.' prefix, no final norm.
     result = trunk.load_state_dict({k[len('model.'):]: v for k, v in state.items()}, strict=False)

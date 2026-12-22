@@ -88,7 +88,7 @@ def main(args):
         set_random_seed(config.seed)
 
     print("Creating model")
-    model = GLCNet()
+    model = GLCNet(pretrained=True)
     model.to(device)
 
     if config.precisionHigh:

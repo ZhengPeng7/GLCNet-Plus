@@ -33,10 +33,12 @@ from models.backbones.build_backbone import DinoRes4Head
 
 
 class GLCNet(nn.Module):
-    def __init__(self):
+    def __init__(self, pretrained=False):
+        """pretrained: read the DINOv3 weights file into the backbone and the heads that continue it. Only training from scratch
+        needs it (train.py passes True); evaluation and inference load a checkpoint afterwards, which holds every weight."""
         super(GLCNet, self).__init__()
         print('Using backbone:', config.bb)
-        backbone, box_head = build_backbone(config.bb, pretrained=True)
+        backbone, box_head = build_backbone(config.bb, pretrained=pretrained)
 
         anchor_generator = AnchorGenerator(
             sizes=((32, 64, 128, 256, 512),), aspect_ratios=((0.5, 1.0, 2.0),)
@@ -68,7 +70,7 @@ class GLCNet(nn.Module):
             # The norm-free linear predictor needs a normalised input: res4_conv ends in BN + ReLU, while the
             # dino_block head returns the raw max-pooled ViT residual stream, on which stage-1 box training diverges.
             faster_rcnn_predictor = nn.Sequential(nn.BatchNorm2d(config.roi_head_box_channels[1], eps=1e-3), faster_rcnn_predictor)
-        reid_head = deepcopy(box_head) if config.roi_head_stage2_copies_stage1 else build_roi_head('res4_conv', backbone)
+        reid_head = deepcopy(box_head) if config.roi_head_stage2_copies_stage1 else build_roi_head('res4_conv', backbone, pretrained)
         box_roi_pool = MultiScaleRoIAlign(
             featmap_names=["feat_res3"], output_size=config.roi_pool_output_size, sampling_ratio=config.roi_pool_sampling_ratio
         )
@@ -84,7 +86,7 @@ class GLCNet(nn.Module):
                 cxt_scene_extractor = pointwise_extractor
 
         if config.multi_part_matching:
-            self.mps = MultiPartSpliter()
+            self.mps = MultiPartSpliter(pretrained)
             if config.mps_share_s1_block:
                 # After both trunks are built, so init draws the same RNG as with the switch off.
                 self.mps.shared_head.blocks[0] = box_head.block.blocks[0]
