@@ -6,7 +6,7 @@ class ConfigMisc:
         self.device = ['cuda', 'cpu'][0]
         # CPU cores per GPU, the size of the evaluation ranking pool (eval_func.CPU_COUNT): set it to your machine's.
         # Execution-only, so not in the digest.
-        self.cpu_cores = 16
+        self.cpu_cores = 8
 
         # Reproducibility
         self.seed = 1

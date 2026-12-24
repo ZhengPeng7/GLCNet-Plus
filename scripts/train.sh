@@ -25,9 +25,9 @@ mkdir "${output_dir}" || { echo "Run dir ${output_dir} already exists (or cannot
 
 echo "Training started at $(date)"
 echo "Task: ${task} | GPUs: ${devices} (${nproc_per_node}-proc) | Output: ${output_dir} ${cbgm_flag}"
-# torch_compile only: Inductor otherwise starts min(32, CPU affinity) compile workers; 12 + 3 train loader workers
-# + the trainer = the 16 CPU cores per GPU of configs/misc.py cpu_cores.
-export TORCHINDUCTOR_COMPILE_THREADS=${TORCHINDUCTOR_COMPILE_THREADS:-12}
+# torch_compile only: Inductor otherwise starts min(32, CPU affinity) compile workers; 4 + 3 train loader workers
+# (batch size 3) + the trainer = the 8 CPU cores per GPU of configs/misc.py cpu_cores.
+export TORCHINDUCTOR_COMPILE_THREADS=${TORCHINDUCTOR_COMPILE_THREADS:-4}
 
 # torchrun turns Ctrl-C into exit 1; re-raise SIGINT at the end so the calling scripts stop (exit 130 would not).
 interrupted=""; trap 'interrupted=1' INT
