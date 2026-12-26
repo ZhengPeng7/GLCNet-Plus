@@ -36,7 +36,7 @@
 This repo is the official implementation of "**Contextual Person Search with Extended Identity**" (GLCNet+).
 <!-- TODO(release): link the paper in the sentence above once it is public. -->
 
-Person search finds a query person in a gallery of whole, uncropped scene images: it has to detect every person and tell which one is the query. GLCNet+ is the successor of [GLCNet](https://github.com/ZhengPeng7/GLCNet) (___ICASSP 2023___). Most methods describe a person by one pooled feature of the detection box; GLCNet+ extends this identity embedding with the evidence around the box and inside it -- the scene the person is in, the people the person is with, and the body parts that one pooled feature discards -- on a frozen [DINOv3](https://github.com/facebookresearch/dinov3) backbone adapted with [LoRA](https://github.com/microsoft/LoRA). It reaches **75.9 mAP on [PRW](https://github.com/liangzheng06/PRW-baseline)**, **98.5 on [CUHK-SYSU](https://github.com/ShuangLI59/person_search)** and **61.0 on [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS)**, against 62.0, 97.8 and 47.3 for the strongest previous methods in our comparison, without any test-time re-ranking.
+Person search finds a query person in a gallery of whole, uncropped scene images: it has to detect every person and tell which one is the query. GLCNet+ is the successor of [GLCNet](https://github.com/ZhengPeng7/GLCNet) (___ICASSP 2023___). Most methods describe a person by one pooled feature of the detection box; GLCNet+ extends this identity embedding with the evidence around the box and inside it -- the scene the person is in, the people the person is with, and the body parts that one pooled feature discards -- on a frozen [DINOv3](https://github.com/facebookresearch/dinov3) backbone adapted with [LoRA](https://github.com/microsoft/LoRA). It reaches **75.9 mAP on [PRW](https://github.com/liangzheng06/PRW-baseline)**, **98.5 on [CUHK-SYSU](https://github.com/ShuangLI59/person_search)** and **61.4 on [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS)**, against 62.0, 97.8 and 47.3 for the strongest previous methods in our comparison, without any test-time re-ranking.
 
 > [!NOTE]
 > **What is released now** is the academic side of the work: the code, and the weights and results of the paper's three benchmarks.
@@ -109,7 +109,7 @@ Without group context, a different person dressed like the query outranks the tr
 
 What this buys in practice (all numbers from the paper; inference and training are measured on a single RTX 5090 with bf16):
 
-+ **Accuracy.** mAP `47.0 -> 75.9` on [PRW](https://github.com/liangzheng06/PRW-baseline), `95.6 -> 98.5` on [CUHK-SYSU](https://github.com/ShuangLI59/person_search) and `45.9 -> 61.0` on [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS), from GLCNet to GLCNet+, with no test-time re-ranking.
++ **Accuracy.** mAP `47.0 -> 75.9` on [PRW](https://github.com/liangzheng06/PRW-baseline), `95.6 -> 98.5` on [CUHK-SYSU](https://github.com/ShuangLI59/person_search) and `45.9 -> 61.4` on [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS), from GLCNet to GLCNet+, with no test-time re-ranking.
 + **Training cost.** The backbone stays frozen: a full training on PRW takes about `1.9 hours` on one GPU, with `16.0 GB` of GPU memory at a batch of 3 frames (about `1.3 hours` and `9.8 GB` without LoRA).
 + **Inference.** `36.9 ms` per PRW frame at an input of about `843x1500`, with a peak GPU memory of `1.14 GB`.
 + **Several sizes.** The same model runs on other DINOv3 sizes: from DINOv3-S (20M parameters, `11.7 ms` per frame, 65.6 mAP on PRW) to DINOv3-H+ (653M parameters, 78.5 mAP); see [Backbone scaling](#backbone-scaling).
@@ -181,7 +181,13 @@ Try it in the browser on the [Hugging Face Space](https://huggingface.co/spaces/
 
 ## Model Zoo
 
-Every released model is listed below, with every place it can be downloaded from. **GitHub** is the checkpoint file attached to the [`weights` release](https://github.com/ZhengPeng7/GLCNet-Plus/releases/tag/weights) of this repo, which takes files up to 2 GiB; **Google Drive** is the folder of the checkpoint together with its evaluation records and training log, all of them in [one folder](https://drive.google.com/drive/folders/1Y5TggxpBJWUrmtcyw2pRNx5yp-Xu6jHp); **Hugging Face** is the model repo that loads with [`transformers`](https://github.com/huggingface/transformers), all of them in [this collection](https://huggingface.co/collections/ZhengPeng7/glcnet-plus-6b25c7f2af7c7852ad030c6a). Results are in %, without any test-time re-ranking (such as [CBGM](https://github.com/serend1p1ty/SeqNet)). The mAP / top-1 of a released model are those of its released weights; numbers taken from the paper are marked as such.
+Every released model is listed below by the file name of its checkpoint. Where to download them:
+
++ **Google Drive**: [all checkpoints](https://drive.google.com/drive/folders/1Y5TggxpBJWUrmtcyw2pRNx5yp-Xu6jHp), each in a folder of the same name with its evaluation records and training log; those without LoRA and those of the other DINOv3 sizes are in the subfolders.
++ **GitHub**: the checkpoint files alone, attached to the [`weights` release](https://github.com/ZhengPeng7/GLCNet-Plus/releases/tag/weights) of this repo, except those over 2 GiB, the file size limit of GitHub Releases.
++ **Hugging Face**: the model repos that load with [`transformers`](https://github.com/huggingface/transformers), gathered in [this collection](https://huggingface.co/collections/ZhengPeng7/glcnet-plus-6b25c7f2af7c7852ad030c6a).
+
+Results are in %, without any test-time re-ranking (such as [CBGM](https://github.com/serend1p1ty/SeqNet)). The mAP / top-1 of a released model are those of its released weights; numbers taken from the paper are marked as such.
 
 #### Standard and lite models
 
@@ -191,7 +197,7 @@ Every released model is listed below, with every place it can be downloaded from
 | Parameters, frozen backbone included | 254M | **26M** |
 | Inference time per [PRW](https://github.com/liangzheng06/PRW-baseline) frame | 36.9 ms | **12.6 ms** |
 | [PRW](https://github.com/liangzheng06/PRW-baseline): mAP / top-1 | **76.1** / **94.7** | 67.6 / 93.8 |
-| [CUHK-SYSU](https://github.com/ShuangLI59/person_search): mAP / top-1 | **98.6** / **98.8** | 97.2 / 97.7 |
+| [CUHK-SYSU](https://github.com/ShuangLI59/person_search): mAP / top-1 | **98.7** / **99.0** | 97.2 / 97.7 |
 | [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS) (N = 10): mAP / top-1 | **61.3** / **92.8** | 54.6 / 90.6 |
 
 Parameters and inference times are those of the paper, measured on an RTX 5090 with batch size 1 and bf16.
@@ -200,35 +206,35 @@ Parameters and inference times are those of the paper, measured on an RTX 5090 w
 
 *Not available yet.* The released models are each trained on the training split of one benchmark, which is what the paper compares; a model for general use would be trained on all of them together and on more data.
 
-<!-- TODO(release): table of general-use weights with training sets, test sets, metrics and download links. -->
+<!-- TODO(release): table of general-use weights with training sets, test sets and metrics. -->
 
 #### Models in the paper, for comparison on benchmarks
 
 Each model is trained on the training split of one benchmark and tested on its test split.
 
-| Benchmark | Backbone | Checkpoint | mAP&nbsp;/&nbsp;top&#8209;1 | Download |
-| :--- | :---: | :--- | :---: | :---: |
-| PRW | DINOv3-L | `GLCNet-Plus-PRW-epoch_12.pth` | 76.1&nbsp;/&nbsp;94.7 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-PRW-epoch_12.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1f_EZQI6g3qk5Qo_6XS8B9vsI_NinhhIN)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus-PRW) |
-| CUHK-SYSU | DINOv3-L | `GLCNet-Plus-CUHK-SYSU-epoch_11.pth` | 98.6&nbsp;/&nbsp;98.8 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-CUHK-SYSU-epoch_11.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/11Nymw7lJp_83WeFb_i65ryOJBrNfBkHD)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus-CUHK-SYSU) |
-| MovieNet-PS, N&nbsp;=&nbsp;10 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N10-epoch_10.pth` | 61.3&nbsp;/&nbsp;92.8 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N10-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/159UJvY9LYS2UC9_rYsO00eMZcNejmTu-)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N10) |
-| MovieNet-PS, N&nbsp;=&nbsp;30 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N30-epoch_9.pth` | 65.2&nbsp;/&nbsp;93.1 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N30-epoch_9.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1PYymy11xn_TkKbrJiaDlpKAWU_zc0IxY)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N30) |
-| MovieNet-PS, N&nbsp;=&nbsp;70 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N70-epoch_9.pth` | 67.0&nbsp;/&nbsp;93.5 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N70-epoch_9.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1PpvKrosLg82oz-d6KaBfy1KMfvoXMIXt)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus-MovieNet-PS_N70) |
-| PRW | DINOv3-S+ (lite) | `GLCNet-Plus-PRW-bb_dino_v3_s_plus-epoch_10.pth` | 67.6&nbsp;/&nbsp;93.8 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-PRW-bb_dino_v3_s_plus-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/12ep2J5h7Ujn_5QlMbfWGtjuDzOLA_SIB)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-PRW) |
-| CUHK-SYSU | DINOv3-S+ (lite) | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s_plus-epoch_12.pth` | 97.2&nbsp;/&nbsp;97.7 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s_plus-epoch_12.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1ROga-w--SSCAbtUchcWOIrDUU__8OS9g)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-CUHK-SYSU) |
-| MovieNet-PS, N&nbsp;=&nbsp;10 | DINOv3-S+ (lite) | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s_plus-epoch_10.pth` | 54.6&nbsp;/&nbsp;90.6 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s_plus-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1G79b-t9Xz1Bc5a_c4lw2rblLNiiDUyVv)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-MovieNet-PS_N10) |
+| Benchmark | Backbone | Checkpoint | mAP&nbsp;/&nbsp;top&#8209;1 |
+| :--- | :---: | :--- | :---: |
+| PRW | DINOv3-L | `GLCNet-Plus-PRW-epoch_12.pth` | 76.1&nbsp;/&nbsp;94.7 |
+| CUHK-SYSU | DINOv3-L | `GLCNet-Plus-CUHK-SYSU-epoch_12.pth` | 98.7&nbsp;/&nbsp;99.0 |
+| MovieNet-PS, N&nbsp;=&nbsp;10 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N10-epoch_10.pth` | 61.3&nbsp;/&nbsp;92.8 |
+| MovieNet-PS, N&nbsp;=&nbsp;30 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N30-epoch_10.pth` | 65.8&nbsp;/&nbsp;93.0 |
+| MovieNet-PS, N&nbsp;=&nbsp;70 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N70-epoch_10.pth` | 67.0&nbsp;/&nbsp;93.4 |
+| PRW | DINOv3-S+ (lite) | `GLCNet-Plus-PRW-bb_dino_v3_s_plus-epoch_10.pth` | 67.6&nbsp;/&nbsp;93.8 |
+| CUHK-SYSU | DINOv3-S+ (lite) | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s_plus-epoch_12.pth` | 97.2&nbsp;/&nbsp;97.7 |
+| MovieNet-PS, N&nbsp;=&nbsp;10 | DINOv3-S+ (lite) | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s_plus-epoch_10.pth` | 54.6&nbsp;/&nbsp;90.6 |
 
-+ CUHK-SYSU is tested with galleries of 100 images; with galleries of 500 images, the two CUHK-SYSU models reach 98.0 / 98.2 (DINOv3-L) and 96.1 / 96.8 (DINOv3-S+).
++ CUHK-SYSU is tested with galleries of 100 images; with galleries of 500 images, the two CUHK-SYSU models reach 98.2 / 98.4 (DINOv3-L) and 96.1 / 96.8 (DINOv3-S+).
 + MovieNet-PS has several training splits, with at most N instances per identity; it is tested with galleries of 2,000 images.
-+ The numbers are those of the released weights run by `scripts/eval.sh` in its default inference setting (bf16 weights). The evaluation records saved with the weights were written during training, with float32 weights under bf16 autocast, so they differ by up to 0.5; the record of the N = 30 model was also written with the test-time option `ctx_confirm_only_gating_test = True`, not the default of the code (`False`).
++ The numbers are those of the released weights run by `scripts/eval.sh` in its default inference setting (bf16 weights). The evaluation records saved with the weights were written during training, with float32 weights under bf16 autocast, so they differ by up to 0.5.
 + The models on Hugging Face hold the tensors of the checkpoints of this repo, unchanged; [Quick Start](#run-a-released-checkpoint-with-this-repo) shows how to write a checkpoint file from one. To load a checkpoint of a lite model with this repo, select its backbone in `configs/model.py`: `dino_v3_s_plus` (the index at the end of the `self.bb = [...]` list).
 
 The ablation studies of the paper are run on GLCNet+ without [LoRA](https://github.com/microsoft/LoRA) on the backbone. Its results are the row *GLCNet+ without LoRA* of [Quantitative results on benchmarks](#quantitative-results-on-benchmarks), means over training runs; to load one of its checkpoints, switch the LoRA off with `trunk_lora_last_n_blocks` in `configs/model.py` (index 0 of its list).
 
-| Benchmark | Backbone | Checkpoint | mAP&nbsp;/&nbsp;top&#8209;1 | Download |
-| :--- | :---: | :--- | :---: | :---: |
-| PRW | DINOv3-L | `GLCNet-Plus-PRW-without_trunk_lora-epoch_8.pth` | 73.6&nbsp;/&nbsp;94.5 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-PRW-without_trunk_lora-epoch_8.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1QMW6aQNuPW-8VBRoznHT6oKilOXFzZRk) |
-| CUHK-SYSU | DINOv3-L | `GLCNet-Plus-CUHK-SYSU-without_trunk_lora-epoch_12.pth` | 98.3&nbsp;/&nbsp;98.6 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-CUHK-SYSU-without_trunk_lora-epoch_12.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1wRVnIebkQSc4_aIgNGL49r6G7imq5BwN) |
-| MovieNet-PS, N&nbsp;=&nbsp;10 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N10-without_trunk_lora-epoch_10.pth` | 60.2&nbsp;/&nbsp;92.7 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N10-without_trunk_lora-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1GwbgvBRSf-NUiU7WgcBjwE0dRBg8rRmB) |
+| Benchmark | Backbone | Checkpoint | mAP&nbsp;/&nbsp;top&#8209;1 |
+| :--- | :---: | :--- | :---: |
+| PRW | DINOv3-L | `GLCNet-Plus-PRW-without_trunk_lora-epoch_12.pth` | 73.6&nbsp;/&nbsp;94.1 |
+| CUHK-SYSU | DINOv3-L | `GLCNet-Plus-CUHK-SYSU-without_trunk_lora-epoch_12.pth` | 98.3&nbsp;/&nbsp;98.6 |
+| MovieNet-PS, N&nbsp;=&nbsp;10 | DINOv3-L | `GLCNet-Plus-MovieNet-PS_N10-without_trunk_lora-epoch_10.pth` | 60.2&nbsp;/&nbsp;92.7 |
 
 The mAP / top-1 (%) are those of the released weights, evaluated as in the table above; with galleries of 500 images, the CUHK-SYSU model reaches 97.8 / 98.2.
 
@@ -236,37 +242,37 @@ The mAP / top-1 (%) are those of the released weights, evaluated as in the table
 
 The same model and training recipe with other DINOv3 sizes; in every size, [LoRA](https://github.com/microsoft/LoRA) is added to the later half of the frozen backbone blocks.
 
-<details><summary>The sizes: parameters, inference time, mAP on the three benchmarks, and downloads</summary>
+<details><summary>The sizes: parameters, inference time, mAP on the three benchmarks, and checkpoints</summary>
 
 mAP (%) as in the paper: mean and standard deviation over training runs. Parameters count the whole model, frozen backbone included; the inference time is per PRW frame on an RTX 5090.
 
 | DINOv3 | `bb` in `configs/model.py` | Params (M) | Inference (ms/frame) | [PRW](https://github.com/liangzheng06/PRW-baseline) | [CUHK-SYSU](https://github.com/ShuangLI59/person_search) | CUHK-SYSU, gallery of 500 | [MovieNet-PS](https://huggingface.co/datasets/ZhengPeng7/MovieNet-PS) (N = 10) |
 | :---: | :-- | :---: | :---: | :---: | :---: | :---: | :---: |
-| S | `dino_v3_s` | 20 | 11.7 | 65.62 ± 0.19 | 96.38 ± 0.27 | 94.95 ± 0.35 | 54.24 ± 0.26 |
-| S+ (lite) | `dino_v3_s_plus` | 26 | 12.6 | 67.15 ± 0.49 | 97.16 ± 0.09 | 95.98 ± 0.22 | 54.55 ± 0.12 |
-| B | `dino_v3_b` | 79 | 17.8 | 69.53 ± 0.36 | 97.34 ± 0.20 | 96.35 ± 0.17 | 57.01 ± 0.11 |
-| **L (default)** | `dino_v3_l` | 254 | 36.9 | 75.90 ± 0.15 | 98.51 ± 0.08 | 98.04 ± 0.13 | 60.98 ± 0.53 |
-| H+ | `dino_v3_h_plus` | 653 | 71.4 | 78.51 ± 0.17 | 98.62 ± 0.08 | 98.20 ± 0.03 | 63.81 ± 0.34 |
+| S | `dino_v3_s` | 20 | 11.7 | 65.62 ± 0.19 | 96.44 ± 0.18 | 95.07 ± 0.25 | 54.01 ± 0.39 |
+| S+ (lite) | `dino_v3_s_plus` | 26 | 12.6 | 67.15 ± 0.49 | 97.06 ± 0.13 | 95.88 ± 0.20 | 54.33 ± 0.46 |
+| B | `dino_v3_b` | 79 | 17.8 | 69.53 ± 0.36 | 97.32 ± 0.14 | 96.32 ± 0.17 | 57.05 ± 0.35 |
+| **L (default)** | `dino_v3_l` | 254 | 36.9 | 75.90 ± 0.15 | 98.49 ± 0.10 | 97.99 ± 0.12 | 61.38 ± 0.56 |
+| H+ | `dino_v3_h_plus` | 653 | 71.4 | 78.51 ± 0.17 | 98.62 ± 0.07 | 98.22 ± 0.06 | 63.75 ± 0.21 |
 
 DINOv3-7B (`dino_v3_7b`), trained on PRW only, reaches 79.95 mAP there, with 5,225M parameters and 407.5 ms per frame.
 
-The checkpoints of these sizes, one per benchmark; those of DINOv3-L are the GLCNet+ models above. The part after `bb_` in a file name is the backbone to select with `bb` in `configs/model.py` before loading the checkpoint. The mAP / top-1 (%) are those of the released weights, one training run each, evaluated as in the tables above; with galleries of 500 images, the CUHK-SYSU models reach 95.1 / 95.9 (S), 96.1 / 96.8 (S+), 96.3 / 96.8 (B) and 98.2 / 98.4 (H+).
+The checkpoints of these sizes, one per benchmark; those of DINOv3-L are the GLCNet+ models above. The part after `bb_` in a file name is the backbone to select with `bb` in `configs/model.py` before loading the checkpoint. The mAP / top-1 (%) are those of the released weights, one training run each, evaluated as in the tables above; with galleries of 500 images, the CUHK-SYSU models reach 95.1 / 95.9 (S), 96.1 / 96.8 (S+), 96.3 / 96.8 (B) and 98.3 / 98.6 (H+).
 
-| DINOv3 | Benchmark | Checkpoint | mAP&nbsp;/&nbsp;top&#8209;1 | Download |
-| :---: | :--- | :--- | :---: | :---: |
-| S | PRW | `GLCNet-Plus-PRW-bb_dino_v3_s-epoch_9.pth` | 66.2&nbsp;/&nbsp;93.1 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-PRW-bb_dino_v3_s-epoch_9.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/101VtBGRDPzK2U_FAI8g1up6ZQ2WB8InY) |
-| S | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s-epoch_12.pth` | 96.4&nbsp;/&nbsp;96.8 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s-epoch_12.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1p73xPoJyeqd42Udnnyv4ie4WAw_uydj0) |
-| S | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s-epoch_10.pth` | 54.4&nbsp;/&nbsp;90.8 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1xHl6L_g9Q9ACJukbvFQj3k9aXLsr5wQw) |
-| S+ (lite) | PRW | `GLCNet-Plus-PRW-bb_dino_v3_s_plus-epoch_10.pth` | 67.6&nbsp;/&nbsp;93.8 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-PRW-bb_dino_v3_s_plus-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/12ep2J5h7Ujn_5QlMbfWGtjuDzOLA_SIB)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-PRW) |
-| S+ (lite) | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s_plus-epoch_12.pth` | 97.2&nbsp;/&nbsp;97.7 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s_plus-epoch_12.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1ROga-w--SSCAbtUchcWOIrDUU__8OS9g)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-CUHK-SYSU) |
-| S+ (lite) | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s_plus-epoch_10.pth` | 54.6&nbsp;/&nbsp;90.6 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s_plus-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1G79b-t9Xz1Bc5a_c4lw2rblLNiiDUyVv)&nbsp;/ [Hugging&nbsp;Face](https://huggingface.co/ZhengPeng7/GLCNet-Plus_lite-MovieNet-PS_N10) |
-| B | PRW | `GLCNet-Plus-PRW-bb_dino_v3_b-epoch_11.pth` | 70.0&nbsp;/&nbsp;93.7 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-PRW-bb_dino_v3_b-epoch_11.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1f6s8njrkXDbLt7fuO410Mi5a2qU07ZV6) |
-| B | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_b-epoch_12.pth` | 97.5&nbsp;/&nbsp;97.9 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-CUHK-SYSU-bb_dino_v3_b-epoch_12.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/17WziK9KM7qVrIsrE-6eSwUXAYYY7lNLx) |
-| B | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_b-epoch_10.pth` | 57.1&nbsp;/&nbsp;91.7 | [GitHub](https://github.com/ZhengPeng7/GLCNet-Plus/releases/download/weights/GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_b-epoch_10.pth)&nbsp;/ [Google&nbsp;Drive](https://drive.google.com/drive/folders/1opuOkRc2cfnuo65fNVv6R7bP3b2-HWsy) |
-| H+ | PRW | `GLCNet-Plus-PRW-bb_dino_v3_h_plus-epoch_10.pth` | 78.9&nbsp;/&nbsp;95.1 | [Google&nbsp;Drive](https://drive.google.com/drive/folders/1_3SXwHlh_Qq0Ei8ZiaXqYvllQxPqm70G) (2.4 GiB, over the file size limit of GitHub Releases) |
-| H+ | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_h_plus-epoch_11.pth` | 98.7&nbsp;/&nbsp;98.9 | [Google&nbsp;Drive](https://drive.google.com/drive/folders/1Rlyg9-McHOg_QK0EskNJima2jJgLq8Xy) (2.4 GiB, over the file size limit of GitHub Releases) |
-| H+ | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_h_plus-epoch_9.pth` | 64.5&nbsp;/&nbsp;93.4 | [Google&nbsp;Drive](https://drive.google.com/drive/folders/1S8RkSkvkJnNmscVojNvdS_czNHyhAImN) (2.4 GiB, over the file size limit of GitHub Releases) |
-| 7B | PRW | `GLCNet-Plus-PRW-bb_dino_v3_7b-epoch_9.pth` | 80.1&nbsp;/&nbsp;96.0 | [Google&nbsp;Drive](https://drive.google.com/drive/folders/1MShuN7arhGVzaAETXRKziygQETq6iz1O) (19.5 GiB, over the file size limit of GitHub Releases) |
+| DINOv3 | Benchmark | Checkpoint | mAP&nbsp;/&nbsp;top&#8209;1 |
+| :---: | :--- | :--- | :---: |
+| S | PRW | `GLCNet-Plus-PRW-bb_dino_v3_s-epoch_9.pth` | 66.2&nbsp;/&nbsp;93.1 |
+| S | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s-epoch_12.pth` | 96.4&nbsp;/&nbsp;96.8 |
+| S | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s-epoch_10.pth` | 54.4&nbsp;/&nbsp;90.8 |
+| S+ (lite) | PRW | `GLCNet-Plus-PRW-bb_dino_v3_s_plus-epoch_10.pth` | 67.6&nbsp;/&nbsp;93.8 |
+| S+ (lite) | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_s_plus-epoch_12.pth` | 97.2&nbsp;/&nbsp;97.7 |
+| S+ (lite) | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_s_plus-epoch_10.pth` | 54.6&nbsp;/&nbsp;90.6 |
+| B | PRW | `GLCNet-Plus-PRW-bb_dino_v3_b-epoch_11.pth` | 70.0&nbsp;/&nbsp;93.7 |
+| B | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_b-epoch_12.pth` | 97.5&nbsp;/&nbsp;97.9 |
+| B | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_b-epoch_10.pth` | 57.1&nbsp;/&nbsp;91.7 |
+| H+ | PRW | `GLCNet-Plus-PRW-bb_dino_v3_h_plus-epoch_10.pth` | 78.9&nbsp;/&nbsp;95.1 |
+| H+ | CUHK-SYSU | `GLCNet-Plus-CUHK-SYSU-bb_dino_v3_h_plus-epoch_12.pth` | 98.7&nbsp;/&nbsp;98.9 |
+| H+ | MovieNet-PS, N&nbsp;=&nbsp;10 | `GLCNet-Plus-MovieNet-PS_N10-bb_dino_v3_h_plus-epoch_10.pth` | 63.7&nbsp;/&nbsp;93.7 |
+| 7B | PRW | `GLCNet-Plus-PRW-bb_dino_v3_7b-epoch_9.pth` | 80.1&nbsp;/&nbsp;96.0 |
 
 </details>
 
@@ -289,8 +295,8 @@ mAP / top-1 (%), without test-time re-ranking unless marked. [MovieNet-PS](https
 | [SeqNeXt+GFN](https://github.com/LukeJaffe/GFN) ‡ (WACV 2023) | ConvNeXt-B | 96.4 / 97.0 | 58.3 / 92.4 | 43.6 / 87.3 |
 | [SEAS](https://github.com/whbdmu/SEAS) (IJCAI 2024) | ConvNeXt-B | 97.1 / 97.8 | 60.5 / 89.5 | 47.3 / 84.7 |
 | [DiffPS](https://github.com/PerceptualAI-Lab/DiffPS) (ICCV 2025) | SD-2.1 UNet | 97.8 / 98.4 | 62.0 / 91.0 | 43.5 / 87.5 |
-| GLCNet+ without [LoRA](https://github.com/microsoft/LoRA) | [DINOv3-L](https://github.com/facebookresearch/dinov3) | 98.3 / 98.6 | 73.3 / **94.7** | 59.9 / 92.6 |
-| **GLCNet+** | [DINOv3-L](https://github.com/facebookresearch/dinov3) | **98.5** / **98.8** | **75.9** / 94.6 | **61.0** / **93.0** |
+| GLCNet+ without [LoRA](https://github.com/microsoft/LoRA) | [DINOv3-L](https://github.com/facebookresearch/dinov3) | 98.3 / 98.7 | 73.3 / **94.7** | 59.9 / 92.8 |
+| **GLCNet+** | [DINOv3-L](https://github.com/facebookresearch/dinov3) | **98.5** / **98.8** | **75.9** / 94.6 | **61.4** / **93.1** |
 
 ‡ with added test-time re-scoring. The three other methods are those with the best mAP or top-1 on a benchmark among the previous methods of the paper's comparison; their MovieNet-PS results are from our retraining with their released code. The rows of GLCNet+ are means over training runs, so they differ by a few tenths from the single released checkpoints of the [Model Zoo](#model-zoo).
 
